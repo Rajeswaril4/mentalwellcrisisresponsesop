@@ -289,7 +289,8 @@ class AgentManager:
             res = self.state.get_approved_output(run_id, "research")
             val = self.state.get_approved_output(run_id, "validation")
             chapters = gen.get("chapters", [])
-            sources = res.get("sources", [])
+            sources = self.state.list_research_sources_as_registry_dicts(run_id) or res.get("sources", [])
+            history = self.state.list_source_verification_history(run_id)
             bundle = export_sop_bundle(
                 self.structured_dir / "sop",
                 scenario,
@@ -297,6 +298,9 @@ class AgentManager:
                 sources,
                 validation_status="VALIDATED" if val.get("passed") else "FAILED",
                 version="1.0-DRAFT",
+                verification_history=history,
+                claim_traceability=val.get("claim_traceability", []),
+                citation_warnings=val.get("citation_warnings", []),
             )
             title = scenario.get("sop_title") or f"Mental Wellness Crisis Response SOP: {scenario['name']}"
             self.state.save_document(
@@ -380,9 +384,17 @@ class AgentManager:
                 self._log_both("info", f"Starting task '{key}' (attempt {attempts})", task_id=key, agent_id=spec.agent_id)
                 rec = RecordingProvider(self.provider, st, rid, key, spec.agent_id)
                 agent = AGENT_CLASSES[spec.agent_id](rec, self.run_dir, self.config)
+                persisted_sources = st.list_research_sources_as_registry_dicts(rid)
+                verification_history = st.list_source_verification_history(rid)
                 run_spec = replace(
                     spec,
-                    input_context={**spec.input_context, "dependency_outputs": self._dep_outputs(spec)},
+                    input_context={
+                        **spec.input_context,
+                        "run_id": rid,
+                        "persisted_sources": persisted_sources,
+                        "verification_history": verification_history,
+                        "dependency_outputs": self._dep_outputs(spec),
+                    },
                 )
                 result = agent.run(run_spec)
                 st.save_result(rid, key, result, rec.usage())

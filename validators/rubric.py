@@ -5,7 +5,7 @@ CHAPTER_SCHEMA = {
     "id": "str", "title": "str", "purpose": "str",
     "steps": "list[dict]", "checklist": "list[str]", "decision_table": "list[dict]",
     "references": "list[str]", "jurisdiction_placeholders": "list[str]",
-    "human_review_required": "bool",
+    "human_review_required": "bool", "claims": "?list[dict]",
 }
 STEP_SCHEMA = {"step": "str", "owner": "str", "human_approval_required": "bool"}
 ROW_SCHEMA = {"condition": "str", "risk_level": "str", "action": "str",

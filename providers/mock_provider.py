@@ -42,7 +42,7 @@ def _chapter_content(cid, scn):
     legal_refs = ["SRC-IN-MHCA2017"] if india else []
     c = {
         "purpose_scope": dict(
-            purpose=f"Define the purpose, scope and limits of this SOP for {org}. It sets out operational steps for staff. It does not provide diagnosis or treatment guidance and it is not an emergency response service.",
+            purpose=f"Define the purpose, scope and limits of this SOP for {org}. It sets out operational steps for staff. It does not provide diagnosis or treatment guidance, is not legal advice or clinical approval, and is not an emergency response service.",
             steps=[_step("Confirm the situations this SOP covers with the designated human reviewer.", lead, True),
                    _step("Record the jurisdiction in which the SOP applies before first use.", lead, True),
                    _step("Tell all staff that this SOP supports, and never replaces, professional judgement.", front, False),
@@ -145,6 +145,29 @@ def _chapter_content(cid, scn):
             references=base_refs, jurisdiction_placeholders=[]),
     }[cid]
     c["human_review_required"] = True
+    guidance_refs = [r for r in c["references"] if r != "SRC-IN-MHCA2017"]
+    claims = []
+    if guidance_refs:
+        claims.append(
+            {
+                "claim_id": f"{cid}-C1",
+                "claim_text": c["purpose"],
+                "claim_type": "guidance",
+                "source_ids": guidance_refs,
+                "requires_human_review": True,
+            }
+        )
+    if legal_refs and any(r in legal_refs for r in c["references"]):
+        claims.append(
+            {
+                "claim_id": f"{cid}-L1",
+                "claim_text": "Jurisdiction-specific legal obligations are not asserted and require human legal review against primary legislation.",
+                "claim_type": "legal",
+                "source_ids": legal_refs,
+                "requires_human_review": True,
+            }
+        )
+    c["claims"] = claims
     return c
 
 
@@ -245,6 +268,15 @@ class MockProvider(LLMProvider):
                         _row("Uncertainty or elevated risk", "unknown", "Escalate to senior designated responder.", senior, True),
                     ],
                     "references": ["SRC-WHO-MHGAP"],
+                    "claims": [
+                        {
+                            "claim_id": f"{ch['id']}-C1",
+                            "claim_text": ch.get("purpose") or f"Operational guidance for {ch['title']} (requires qualified human review).",
+                            "claim_type": "guidance",
+                            "source_ids": ["SRC-WHO-MHGAP"],
+                            "requires_human_review": True,
+                        }
+                    ],
                     "jurisdiction_placeholders": ["[JURISDICTION-SPECIFIC LEGAL OBLIGATIONS: to be confirmed by counsel]"],
                     "human_review_required": True,
                 }

@@ -60,6 +60,26 @@ class ApiClient:
     def get_results(self, execution_id: str) -> dict:
         return self._req("GET", f"/api/pipeline/{execution_id}/results")
 
+    def list_sources(self, execution_id: str) -> list[dict]:
+        return self._req("GET", f"/api/pipeline/{execution_id}/sources")
+
+    def get_source_history(self, execution_id: str) -> list[dict]:
+        return self._req("GET", f"/api/pipeline/{execution_id}/sources/history")
+
+    def verify_source(self, execution_id: str, source_id: str, payload: dict) -> dict:
+        return self._req(
+            "POST",
+            f"/api/pipeline/{execution_id}/sources/{source_id}/verify",
+            json=payload,
+        )
+
+    def check_source_url(self, execution_id: str, source_id: str, accessible: bool = True, http_status: int | None = None, detail: str = "") -> dict:
+        return self._req(
+            "POST",
+            f"/api/pipeline/{execution_id}/sources/{source_id}/url-check",
+            json={"accessible": accessible, "http_status": http_status, "detail": detail},
+        )
+
     def approve_execution(self, execution_id: str, reviewer: str, comments: str) -> dict:
         return self._req(
             "POST",

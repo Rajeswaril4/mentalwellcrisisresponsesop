@@ -14,6 +14,7 @@ from typing import Any
 from agents import AGENT_CLASSES
 from config import load_config, resolve_path
 from database.init_db import init_db
+from generators.renderer import export_sop_bundle, render_sop
 from orchestrator import AgentManager, StateManager
 from orchestrator.dependency_graph import DependencyGraph
 from orchestrator.scenario import validate_scenario
@@ -36,6 +37,9 @@ from schemas.api_models import (
     ResearchSourceItem,
     SettingsResponse,
     SettingsUpdateRequest,
+    SourceUrlCheckRequest,
+    SourceVerificationRequest,
+    SourceVerificationResponse,
     ValidationReportResponse,
     ConnectionTestResponse,
 )
@@ -329,6 +333,165 @@ class PipelineService:
             for e in self.state.list_events(execution_id)
         ]
 
+    @staticmethod
+    def _source_row_to_item(r: dict, history_by_id: dict[str, list[dict]] | None = None) -> ResearchSourceItem:
+        sid = r["source_id"]
+        return ResearchSourceItem(
+            source_id=sid,
+            title=r["title"],
+            organization=r["organization"],
+            publication_date=r.get("publication_date") or None,
+            publication_year=r.get("publication_year") or None,
+            document_version=r.get("document_version") or None,
+            jurisdiction=r.get("jurisdiction") or None,
+            url=r.get("url") or None,
+            url_is_landing_page=bool(r.get("url_is_landing_page", 0)),
+            provision=r.get("provision") or None,
+            suggested_provision=r.get("suggested_provision") or None,
+            related_claims=json.loads(r.get("related_claims_json") or "[]"),
+            verification_status=r["verification_status"],
+            evidence_type=r["evidence_type"],
+            flags=json.loads(r.get("flags_json") or "[]"),
+            reviewer_name=r.get("reviewer_name") or None,
+            verified_at=r.get("verified_at") or None,
+            review_notes=r.get("review_notes") or None,
+            discovered_by=r.get("discovered_by") or "registry",
+            legal_review_confirmed=bool(r.get("legal_review_confirmed", 0)),
+            legal_currency_notes=r.get("legal_currency_notes") or None,
+            url_check_status=r.get("url_check_status") or None,
+            url_checked_at=r.get("url_checked_at") or None,
+            verification_history=(history_by_id or {}).get(sid, []),
+        )
+
+    def list_sources(self, execution_id: str) -> list[ResearchSourceItem] | None:
+        run = self.state.get_run(execution_id)
+        if not run:
+            return None
+        hist = self.state.list_source_verification_history(execution_id)
+        by_id: dict[str, list[dict]] = {}
+        for h in hist:
+            by_id.setdefault(h["source_id"], []).append(h)
+        return [self._source_row_to_item(r, by_id) for r in self.state.list_research_sources(execution_id)]
+
+    def get_source_history(self, execution_id: str) -> list[dict] | None:
+        if not self.state.get_run(execution_id):
+            return None
+        return self.state.list_source_verification_history(execution_id)
+
+    def review_source(
+        self, execution_id: str, source_id: str, req: SourceVerificationRequest
+    ) -> SourceVerificationResponse:
+        run = self.state.get_run(execution_id)
+        if not run:
+            raise LookupError(f"Unknown execution_id '{execution_id}'")
+        updated = self.state.update_source_verification(
+            execution_id,
+            source_id,
+            new_status=req.status,
+            reviewer_name=req.reviewer_name,
+            review_notes=req.review_notes,
+            actor_type=req.actor_type,
+            explicit_confirmation=req.explicit_confirmation,
+            url=req.url,
+            provision=req.provision,
+            url_is_landing_page=req.url_is_landing_page,
+            publication_year=req.publication_year,
+            publication_date=req.publication_date,
+            document_version=req.document_version,
+            jurisdiction=req.jurisdiction,
+            legal_review_confirmed=req.legal_review_confirmed,
+            legal_currency_notes=req.legal_currency_notes,
+            related_claims=req.related_claims,
+        )
+        self.state.add_execution_log(
+            execution_id,
+            "INFO" if updated["status"] == "verified" else "WARNING",
+            f"Source '{source_id}' marked {updated['status'].upper()} by {req.reviewer_name}",
+            task_id="source_verification",
+            details={"source_id": source_id, "status": updated["status"], "notes": req.review_notes},
+        )
+        self._refresh_exported_sop_if_present(execution_id, run)
+        sources = self.list_sources(execution_id) or []
+        item = next(s for s in sources if s.source_id == source_id)
+        return SourceVerificationResponse(
+            execution_id=execution_id,
+            source=item,
+            message=f"Source '{source_id}' updated to '{updated['status']}' by {req.reviewer_name}.",
+        )
+
+    def check_source_url(
+        self, execution_id: str, source_id: str, req: SourceUrlCheckRequest
+    ) -> ResearchSourceItem:
+        if not self.state.get_run(execution_id):
+            raise LookupError(f"Unknown execution_id '{execution_id}'")
+        self.state.record_source_url_check(
+            execution_id,
+            source_id,
+            accessible=req.accessible,
+            http_status=req.http_status,
+            detail=req.detail,
+        )
+        sources = self.list_sources(execution_id) or []
+        return next(s for s in sources if s.source_id == source_id)
+
+    def _refresh_exported_sop_if_present(self, execution_id: str, run: dict) -> None:
+        """Regenerate exported SOP artifacts if generation already completed so source statuses stay in sync."""
+        doc_row = self.state.get_document_by_execution(execution_id)
+        gen_task = self.state.get_task(execution_id, "generation")
+        if not doc_row or not gen_task or gen_task["state"] != "APPROVED":
+            return
+        try:
+            gen = json.loads(gen_task["output_json"])
+            chapters = gen.get("chapters", [])
+            sources = self.state.list_research_sources_as_registry_dicts(execution_id)
+            history = self.state.list_source_verification_history(execution_id)
+            val_row = self.state.get_validation_report(execution_id)
+            claim_trace = json.loads(val_row.get("claim_traceability_json") or "[]") if val_row else []
+            cit_warnings = json.loads(val_row.get("citation_warnings_json") or "[]") if val_row else []
+            scenario = json.loads(run["scenario_json"])
+            sdir = self.output_root / run["project_id"] / execution_id / "sop"
+            bundle = export_sop_bundle(
+                sdir,
+                scenario,
+                chapters,
+                sources,
+                validation_status=doc_row.get("validation_status", "VALIDATED"),
+                version=doc_row.get("version", "1.0-DRAFT"),
+                verification_history=history,
+                claim_traceability=claim_trace,
+                citation_warnings=cit_warnings,
+            )
+            flat_sop = self.output_root / execution_id / "SOP.md"
+            if flat_sop.exists():
+                flat_sop.write_text(
+                    render_sop(
+                        scenario,
+                        chapters,
+                        sources,
+                        verification_history=history,
+                        claim_traceability=claim_trace,
+                        citation_warnings=cit_warnings,
+                    ),
+                    encoding="utf-8",
+                )
+            self.state.save_document(
+                {
+                    "document_id": doc_row["document_id"],
+                    "execution_id": execution_id,
+                    "project_id": run["project_id"],
+                    "title": doc_row["title"],
+                    "version": doc_row.get("version", "1.0-DRAFT"),
+                    "format": doc_row.get("format", "all"),
+                    "md_path": str(bundle["markdown"]),
+                    "json_path": str(bundle["json"]),
+                    "pdf_path": str(bundle["pdf"]),
+                    "validation_status": doc_row.get("validation_status", "VALIDATED"),
+                    "summary": {"chapter_count": len(chapters), "source_count": len(sources)},
+                }
+            )
+        except Exception:
+            pass
+
     def get_results(self, execution_id: str) -> PipelineResultsResponse | None:
         run = self.state.get_run(execution_id)
         if not run:
@@ -336,21 +499,13 @@ class PipelineService:
         doc_row = self.state.get_document_by_execution(execution_id)
         doc_detail = self.get_document(doc_row["document_id"]) if doc_row else None
 
+        hist = self.state.list_source_verification_history(execution_id)
+        hist_by_id: dict[str, list[dict]] = {}
+        for h in hist:
+            hist_by_id.setdefault(h["source_id"], []).append(h)
+
         src_rows = self.state.list_research_sources(execution_id)
-        sources = [
-            ResearchSourceItem(
-                source_id=r["source_id"],
-                title=r["title"],
-                organization=r["organization"],
-                publication_date=r["publication_date"],
-                url=r["url"],
-                provision=r["provision"],
-                verification_status=r["verification_status"],
-                evidence_type=r["evidence_type"],
-                flags=json.loads(r["flags_json"] or "[]"),
-            )
-            for r in src_rows
-        ]
+        sources = [self._source_row_to_item(r, hist_by_id) for r in src_rows]
 
         val_row = self.state.get_validation_report(execution_id)
         val_resp = None
@@ -362,6 +517,9 @@ class PipelineService:
                 rubric_results=json.loads(val_row["rubric_results_json"] or "[]"),
                 missing_requirements=json.loads(val_row["missing_requirements_json"] or "[]"),
                 citation_problems=json.loads(val_row["citation_problems_json"] or "[]"),
+                citation_warnings=json.loads(val_row.get("citation_warnings_json") or "[]"),
+                claim_traceability=json.loads(val_row.get("claim_traceability_json") or "[]"),
+                unverified_sources=json.loads(val_row.get("unverified_sources_json") or "[]"),
                 safety_flags=json.loads(val_row["safety_flags_json"] or "[]"),
                 contradictions=json.loads(val_row["contradictions_json"] or "[]"),
                 feedback=json.loads(val_row["feedback_json"] or "[]"),
@@ -407,6 +565,7 @@ class PipelineService:
             human_review_status=run.get("human_review_status") or "PENDING",
             document=doc_detail,
             research_sources=sources,
+            source_verification_history=hist,
             validation_report=val_resp,
             qa_report=qa_report,
             release_report=rel_report,

@@ -29,7 +29,14 @@ class _SOPPdf(FPDF):
         if self.page_no() > 1:
             self.set_font("Helvetica", "I", 8)
             self.set_text_color(100, 116, 139)
-            self.cell(0, 6, "DRAFT OPERATIONAL GUIDANCE - REQUIRES QUALIFIED HUMAN REVIEW", align="R", new_x="LMARGIN", new_y="NEXT")
+            self.cell(
+                0,
+                6,
+                "DRAFT OPERATIONAL GUIDANCE - REQUIRES QUALIFIED HUMAN REVIEW (NOT LEGAL ADVICE OR CLINICAL APPROVAL)",
+                align="R",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
             self.ln(2)
 
     def footer(self):
@@ -55,6 +62,7 @@ def export_sop_pdf(sop_payload: dict, out_path: Path) -> Path:
     version = _ascii_safe(sop_payload.get("version", "1.0-DRAFT"))
     val_status = _ascii_safe(sop_payload.get("validation_status", "PENDING"))
     scenario = sop_payload.get("scenario", {})
+    sources_by_id = {s.get("source_id"): s for s in sop_payload.get("sources_list", []) if s.get("source_id")}
 
     # Title Banner
     pdf.set_fill_color(15, 23, 42)
@@ -71,7 +79,8 @@ def export_sop_pdf(sop_payload: dict, out_path: Path) -> Path:
         5,
         "SAFETY NOTICE: DRAFT OPERATIONAL GUIDANCE - REQUIRES QUALIFIED HUMAN REVIEW. "
         "Generated for a synthetic scenario only. Not an emergency response service; contains no diagnostic "
-        "or treatment instructions; never asserts jurisdiction-specific legal obligations.",
+        "or treatment instructions; never asserts jurisdiction-specific legal obligations. "
+        "AI-generated SOP content is not legal advice or clinical approval.",
         border=1,
         fill=True,
     )
@@ -134,9 +143,13 @@ def export_sop_pdf(sop_payload: dict, out_path: Path) -> Path:
         for item in ch.get("checklist", []):
             pdf.mcell(5, _ascii_safe(f"  [ ] {item}"))
 
-        refs = ", ".join(ch.get("references", []))
+        ref_labels = []
+        for sid in ch.get("references", []):
+            src_obj = sources_by_id.get(sid, {})
+            st = str(src_obj.get("status", "unverified")).upper()
+            ref_labels.append(f"{sid} [{st}]")
         pdf.set_font("Helvetica", "I", 8)
-        pdf.mcell(5, _ascii_safe(f"Sources: {refs}"))
+        pdf.mcell(5, _ascii_safe(f"Sources: {', '.join(ref_labels)}"))
         pdf.ln(4)
 
     # Source Register
@@ -146,14 +159,41 @@ def export_sop_pdf(sop_payload: dict, out_path: Path) -> Path:
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 8)
     for src in sop_payload.get("sources_list", []):
+        st_upper = str(src.get("status", "unverified")).upper()
+        rev_info = (
+            f" | Reviewer: {src.get('reviewer_name')} ({src.get('verified_at') or ''})"
+            if src.get("reviewer_name")
+            else " | Reviewer: Not reviewed"
+        )
+        ver = f" ({src.get('document_version')})" if src.get("document_version") else ""
+        flags = "; ".join(src.get("flags", [])) or "None"
         pdf.mcell(
             4.5,
             _ascii_safe(
                 f"* {src.get('source_id')}: {src.get('title')} ({src.get('organization')}, "
-                f"{src.get('publication_date')}) | Provision: {src.get('provision')} | "
-                f"Status: {src.get('status')} | URL: {src.get('url')}"
+                f"{src.get('publication_date')}{ver}, {src.get('jurisdiction') or 'UNSPECIFIED'}, "
+                f"Type: {src.get('source_type')}) | Provision: {src.get('provision')} | "
+                f"Status: {st_upper} | URL: {src.get('url')}{rev_info} | Flags: {flags}"
             ),
         )
+
+    history = sop_payload.get("verification_history", [])
+    if history:
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_text_color(91, 33, 182)
+        pdf.mcell(6, "Source Verification History")
+        pdf.set_text_color(30, 41, 59)
+        pdf.set_font("Helvetica", "", 8)
+        for h in history:
+            pdf.mcell(
+                4.5,
+                _ascii_safe(
+                    f"* {h.get('changed_at', '')} | {h.get('source_id', '')}: "
+                    f"{h.get('previous_status') or '-'} -> {str(h.get('new_status', '')).upper()} "
+                    f"by {h.get('changed_by', '')} ({h.get('actor_type', '')}) | {h.get('reason', '')}"
+                ),
+            )
 
     pdf.output(str(out_path))
     return out_path

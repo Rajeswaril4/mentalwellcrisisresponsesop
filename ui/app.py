@@ -46,11 +46,12 @@ STAGE_ORDER = [
 
 def _badge(status: str, label: str | None = None) -> str:
     s = str(status or "IDLE")
-    if s in ("COMPLETED", "APPROVED", "VALIDATED", "ok", "PASS", "passed", "verified"):
+    sl = s.lower()
+    if s in ("COMPLETED", "APPROVED", "VALIDATED", "ok", "PASS", "passed") or sl == "verified":
         cls = "badge-ok"
-    elif s in ("FAILED", "REJECTED", "BLOCKED", "degraded", "FAIL", "critical"):
+    elif s in ("FAILED", "REJECTED", "BLOCKED", "degraded", "FAIL", "critical") or sl == "rejected":
         cls = "badge-err"
-    elif s in ("AWAITING_HUMAN_REVIEW", "PENDING", "WARN", "unverified", "major"):
+    elif s in ("AWAITING_HUMAN_REVIEW", "PENDING", "WARN", "major") or sl == "unverified":
         cls = "badge-warn"
     elif s in ("RUNNING", "IN_PROGRESS", "REVIEW", "ASSIGNED"):
         cls = "badge-purple"
@@ -78,7 +79,7 @@ def _render_topbar(health: dict, active_eid: str | None) -> str:
     <div class="topbar">
       <div>
         <div class="topbar-title">Mental Wellness Crisis Response SOP Pipeline</div>
-        <div class="topbar-sub">Synthetic scenarios only. Every draft needs qualified human review.</div>
+        <div class="topbar-sub">Synthetic scenarios only. Every draft needs qualified human review. Not legal advice or clinical approval.</div>
       </div>
       <div class="topbar-badges">
         {_badge("ok" if api_ok else "degraded", "Backend online" if api_ok else "Backend offline")}
@@ -401,43 +402,200 @@ def build_ui(api: ApiClient) -> gr.Blocks:
         except Exception as e:
             return _topbar(eid), f"<div class='safety-banner'>Error: {html.escape(str(e))}</div>", "", "", ""
 
-    def _load_research(eid: str | None):
+    def _source_form_values(s: dict | None):
+        if not s:
+            return "", "", "", "", "", False, False, False
+        return (
+            s.get("url") or "",
+            s.get("provision") or "",
+            s.get("document_version") or "",
+            s.get("jurisdiction") or "",
+            s.get("publication_date") or "",
+            not bool(s.get("url_is_landing_page", True)),
+            bool(s.get("legal_review_confirmed", False)),
+            False,  # explicit_confirmation always starts unchecked
+        )
+
+    def _load_research(eid: str | None, selected_sid: str | None = None):
         if not eid:
-            return "", "<div class='progress-wrap'>Select an execution to inspect research sources.</div>"
+            return (
+                "",
+                "<div class='progress-wrap'>Select an execution to inspect research sources.</div>",
+                gr.update(choices=[], value=None),
+                "",
+                "",
+                "",
+                "",
+                "",
+                False,
+                False,
+                False,
+                "<div class='progress-wrap' style='color:var(--muted)'>No source verification history recorded yet.</div>",
+            )
         try:
             res = api.get_results(eid)
             srcs = res.get("research_sources", [])
+            hist = res.get("source_verification_history", [])
             verified_n = sum(1 for s in srcs if s["verification_status"] == "verified")
+            rejected_n = sum(1 for s in srcs if s["verification_status"] == "rejected")
+            unverified_n = len(srcs) - verified_n - rejected_n
             flagged_n = sum(1 for s in srcs if s.get("flags"))
             kpis = f"""
             <div class="kpi-grid">
               <div class="kpi-card"><div class="kpi-label">Registered Sources</div><div class="kpi-value">{len(srcs)}</div></div>
               <div class="kpi-card"><div class="kpi-label">Human Verified</div><div class="kpi-value" style="color:var(--ok)">{verified_n}</div></div>
-              <div class="kpi-card"><div class="kpi-label">Pending Confirmation</div><div class="kpi-value" style="color:var(--warn)">{len(srcs) - verified_n}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Unverified</div><div class="kpi-value" style="color:var(--warn)">{unverified_n}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Rejected</div><div class="kpi-value" style="color:var(--err)">{rejected_n}</div></div>
               <div class="kpi-card"><div class="kpi-label">Flagged Items</div><div class="kpi-value" style="color:var(--accent)">{flagged_n}</div></div>
             </div>
             """
-            rows = [
-                [
-                    f"<strong>{html.escape(s['title'])}</strong>",
-                    html.escape(s["organization"]),
-                    html.escape(s["publication_date"]),
-                    f"<a href='{html.escape(s['url'])}' target='_blank'>{html.escape(s['url'])}</a>",
-                    f"<code>{html.escape(s['provision'])}</code>",
-                    _badge(s["verification_status"]),
-                    _badge(s["evidence_type"]),
-                    html.escape("; ".join(s.get("flags", [])) or "None"),
-                ]
-                for s in srcs
-            ]
+            rows = []
+            for s in srcs:
+                url_str = s.get("url") or ""
+                url_cell = f"<a href='{html.escape(url_str)}' target='_blank'>{html.escape(url_str)}</a>" if url_str else "<em>Missing</em>"
+                if s.get("url_is_landing_page"):
+                    url_cell += "<br><span style='font-size:11px;color:var(--warn)'>Homepage/landing page only</span>"
+                if s.get("url_check_status"):
+                    url_cell += f"<br><span style='font-size:11px;color:var(--muted)'>URL check: {html.escape(s['url_check_status'])} (does not verify)</span>"
+
+                prov_cell = f"<code>{html.escape(str(s.get('provision') or ''))}</code>"
+                if s.get("suggested_provision"):
+                    prov_cell += f"<br><span style='font-size:11px;color:var(--muted)'>{html.escape(s['suggested_provision'])}</span>"
+
+                rev_cell = (
+                    f"{html.escape(s['reviewer_name'])}<br>{_ts(s.get('verified_at') or '')}"
+                    if s.get("reviewer_name")
+                    else "<span style='color:var(--muted)'>Not reviewed</span>"
+                )
+                if s.get("review_notes"):
+                    rev_cell += f"<br><span style='font-size:11px;color:var(--muted)'>{html.escape(s['review_notes'])}</span>"
+
+                date_ver = html.escape(str(s.get("publication_date") or "N/A"))
+                if s.get("document_version"):
+                    date_ver += f"<br><span style='font-size:11px;color:var(--muted)'>{html.escape(s['document_version'])}</span>"
+
+                rows.append(
+                    [
+                        f"<code>{html.escape(s['source_id'])}</code>",
+                        f"<strong>{html.escape(s['title'])}</strong>",
+                        html.escape(s["organization"]),
+                        date_ver,
+                        html.escape(str(s.get("jurisdiction") or "UNSPECIFIED")),
+                        _badge(s["evidence_type"]),
+                        url_cell,
+                        prov_cell,
+                        _badge(s["verification_status"], s["verification_status"].upper()),
+                        html.escape("; ".join(s.get("flags", [])) or "None"),
+                        rev_cell,
+                    ]
+                )
+
             table_html = _render_table_html(
-                ["Source Title", "Organization", "Date", "URL", "Provision / Page", "Verification", "Evidence Type", "Flags"],
+                [
+                    "Source ID", "Source Title", "Organization", "Date / Version", "Jurisdiction",
+                    "Type", "URL", "Provision / Page", "Status", "Missing Info & Flags", "Human Reviewer",
+                ],
                 rows,
                 "Research stage has not completed for this execution yet.",
             )
-            return kpis, table_html
+
+            hist_rows = [
+                [
+                    _ts(h.get("changed_at", "")),
+                    f"<code>{html.escape(h.get('source_id', ''))}</code>",
+                    _badge(h.get("previous_status") or "NONE"),
+                    _badge(h.get("new_status", "unverified"), str(h.get("new_status", "unverified")).upper()),
+                    html.escape(str(h.get("changed_by", ""))),
+                    html.escape(str(h.get("actor_type", ""))),
+                    html.escape(str(h.get("reason", ""))),
+                ]
+                for h in reversed(hist)
+            ]
+            hist_html = _render_table_html(
+                ["Timestamp", "Source ID", "From", "To", "Changed By", "Actor", "Reason / Notes"],
+                hist_rows,
+                "No source verification audit events recorded yet.",
+            )
+
+            choices = [(f"{s['source_id']} [{s['verification_status'].upper()}] — {s['title'][:45]}", s["source_id"]) for s in srcs]
+            valid_ids = {s["source_id"] for s in srcs}
+            chosen = selected_sid if selected_sid in valid_ids else (srcs[0]["source_id"] if srcs else None)
+            chosen_src = next((s for s in srcs if s["source_id"] == chosen), None)
+            fvals = _source_form_values(chosen_src)
+            return kpis, table_html, gr.update(choices=choices, value=chosen), *fvals, hist_html
         except Exception as e:
-            return "", f"<div class='safety-banner'>Error: {html.escape(str(e))}</div>"
+            return (
+                "",
+                f"<div class='safety-banner'>Error: {html.escape(str(e))}</div>",
+                gr.update(),
+                "",
+                "",
+                "",
+                "",
+                "",
+                False,
+                False,
+                False,
+                "",
+            )
+
+    def _on_select_source(eid: str | None, sid: str | None):
+        if not eid or not sid:
+            return "", "", "", "", "", False, False, False
+        try:
+            srcs = api.list_sources(eid)
+            chosen = next((s for s in srcs if s["source_id"] == sid), None)
+            return _source_form_values(chosen)
+        except Exception:
+            return "", "", "", "", "", False, False, False
+
+    def _review_source(
+        eid: str | None,
+        sid: str | None,
+        action: str,
+        reviewer: str,
+        notes: str,
+        explicit_confirm: bool,
+        direct_url: str,
+        exact_provision: str,
+        doc_version: str,
+        jurisdiction: str,
+        pub_date: str,
+        is_direct_url: bool,
+        legal_confirmed: bool,
+    ):
+        if not eid:
+            return "**Error:** Select an execution first."
+        if not sid:
+            return "**Error:** Select a source first."
+        if len((reviewer or "").strip()) < 2:
+            return "**Enter your human reviewer name/identifier** before changing verification status."
+        if action == "verified" and not explicit_confirm:
+            return "**Explicit confirmation required:** Tick the human confirmation checkbox confirming you opened the source document and verified the exact provision."
+        if action == "rejected" and not (notes or "").strip():
+            return "**Enter review notes** explaining why this source is rejected."
+        try:
+            resp = api.verify_source(
+                eid,
+                sid,
+                {
+                    "status": action,
+                    "reviewer_name": reviewer.strip(),
+                    "review_notes": (notes or "").strip(),
+                    "actor_type": "human",
+                    "explicit_confirmation": bool(explicit_confirm),
+                    "url": (direct_url or "").strip() or None,
+                    "provision": (exact_provision or "").strip() or None,
+                    "url_is_landing_page": not bool(is_direct_url),
+                    "document_version": (doc_version or "").strip() or None,
+                    "jurisdiction": (jurisdiction or "").strip() or None,
+                    "publication_date": (pub_date or "").strip() or None,
+                    "legal_review_confirmed": bool(legal_confirmed),
+                },
+            )
+            return f"**Saved:** {resp['message']}"
+        except Exception as e:
+            return f"**Policy / Validation Error:** {e}"
 
     def _load_preview(eid: str | None):
         if not eid:
@@ -469,18 +627,35 @@ def build_ui(api: ApiClient) -> gr.Blocks:
               </div>
             </div>
             """
-            cit_rows = [
+            cit_rows = []
+            for s in doc.get("source_citations", []):
+                rev = (
+                    f"{html.escape(s['reviewer_name'])} ({html.escape(str(s.get('verified_at') or '')[:10])})"
+                    if s.get("reviewer_name")
+                    else "Not reviewed"
+                )
+                cit_rows.append(
+                    [
+                        f"<code>{html.escape(s['source_id'])}</code>",
+                        html.escape(str(s.get("title") or "")),
+                        html.escape(str(s.get("organization") or "")),
+                        html.escape(str(s.get("publication_date") or "N/A")),
+                        html.escape(str(s.get("jurisdiction") or "UNSPECIFIED")),
+                        _badge(s.get("source_type", "guidance")),
+                        f"<code>{html.escape(str(s.get('provision') or ''))}</code>",
+                        f"<a href='{html.escape(str(s.get('url') or ''))}' target='_blank'>{html.escape(str(s.get('url') or ''))}</a>",
+                        _badge(s.get("status", "unverified"), str(s.get("status", "unverified")).upper()),
+                        html.escape("; ".join(s.get("flags", [])) or "None"),
+                        rev,
+                    ]
+                )
+            cit_html = _render_table_html(
                 [
-                    f"<code>{html.escape(s['source_id'])}</code>",
-                    html.escape(s["title"]),
-                    html.escape(s["organization"]),
-                    html.escape(s["publication_date"]),
-                    f"<code>{html.escape(s['provision'])}</code>",
-                    _badge(s["status"]),
-                ]
-                for s in doc.get("source_citations", [])
-            ]
-            cit_html = _render_table_html(["Source ID", "Title", "Organization", "Date", "Provision", "Status"], cit_rows)
+                    "Source ID", "Title", "Organization", "Date", "Jurisdiction",
+                    "Type", "Provision", "URL", "Status", "Flags", "Reviewer",
+                ],
+                cit_rows,
+            )
 
             chk_rows = []
             for ch in doc.get("chapters", []):
@@ -538,10 +713,19 @@ def build_ui(api: ApiClient) -> gr.Blocks:
 
             missing = "\n".join(f"- {m}" for m in val.get("missing_requirements", [])) or "None"
             cit_probs = "\n".join(f"- {c}" for c in val.get("citation_problems", [])) or "None"
+            cit_warns = "\n".join(f"- {w}" for w in val.get("citation_warnings", [])) or "None"
+            unverified_claims = [c for c in val.get("claim_traceability", []) if c.get("requires_human_review")]
+            claims_md = "\n".join(
+                f"- `{c.get('claim_id')}` ({c.get('chapter_id')}): {c.get('claim_text', '')[:90]} "
+                f"[sources: {', '.join(c.get('source_ids') or []) or 'NONE'}]"
+                for c in unverified_claims[:12]
+            ) or "None"
             contradictions = "\n".join(f"- {c}" for c in val.get("contradictions", [])) or "None"
             summary_issues = (
                 f"**Missing Requirements:**\n{missing}\n\n"
                 f"**Citation Problems:**\n{cit_probs}\n\n"
+                f"**Citation Warnings (Unverified / Unsupported):**\n{cit_warns}\n\n"
+                f"**Claims Requiring Human Review:**\n{claims_md}\n\n"
                 f"**Contradictions:**\n{contradictions}"
             )
             return html_card, rubric_html, safety_html, summary_issues
@@ -787,18 +971,60 @@ def build_ui(api: ApiClient) -> gr.Blocks:
                         res_refresh = gr.Button("↻ Refresh Sources", size="sm", variant="secondary", scale=0, min_width=170)
                     gr.HTML(
                         "<div class='safety-banner' style='margin-bottom:12px'>"
-                        "<strong>Strict Citation Policy:</strong> Sources are never fabricated or auto-verified. "
-                        "Items marked <code>unverified</code> require human confirmation of exact provision and deep URL."
+                        "<strong>Strict Citation Policy:</strong> Sources are never fabricated or automatically verified. "
+                        "Every AI-discovered source remains <code>UNVERIFIED</code> until an authorised human reviewer inspects the actual source document, "
+                        "confirms the direct deep URL and exact provision, and records explicit confirmation. "
+                        "URL accessibility alone does not verify a source. AI-generated SOP content is not legal advice or clinical approval."
                         "</div>"
                     )
                     res_kpis = gr.HTML()
                     res_table_html = gr.HTML()
+
+                    with gr.Column(elem_classes=["saas-card"]):
+                        gr.Markdown("### Human Source Verification & Review")
+                        with gr.Row():
+                            src_select_dd = gr.Dropdown(label="Select Source to Review", choices=[], allow_custom_value=False)
+                            src_reviewer = gr.Textbox(label="Human Reviewer Name / Identifier", placeholder="e.g. A. Rahman, Clinical & Legal Reviewer")
+                        with gr.Row():
+                            src_url = gr.Textbox(label="Direct Document URL (deep link, not homepage)", placeholder="https://...")
+                            src_provision = gr.Textbox(label="Confirmed Exact Provision / Section / Page", placeholder="e.g. Module DEP, pp. 19-24")
+                        with gr.Row():
+                            src_version = gr.Textbox(label="Document Version / Edition", placeholder="e.g. Version 2.0")
+                            src_jurisdiction = gr.Textbox(label="Jurisdiction", placeholder="e.g. international or India")
+                            src_pub_date = gr.Textbox(label="Publication Date / Year", placeholder="e.g. 2016")
+                        src_not_landing = gr.Checkbox(
+                            label="Direct URL confirmed (this URL links directly to the actual document, not an organisation homepage/landing page)",
+                            value=False,
+                        )
+                        src_legal_confirmed = gr.Checkbox(
+                            label="Legal source review confirmed (jurisdiction, legal authority, currency/amendments, and exact statutory section verified by human reviewer)",
+                            value=False,
+                        )
+                        src_explicit_confirm = gr.Checkbox(
+                            label="Explicit human confirmation: I opened the source document and verified that the exact provision supports the associated SOP claim",
+                            value=False,
+                        )
+                        src_notes = gr.Textbox(label="Human Review Notes / Rejection Reason", lines=2, placeholder="Record verification details, amendment/currency checks, or reason for rejection...")
+                        with gr.Row():
+                            src_verify_btn = gr.Button("✓ Confirm & Mark Verified", variant="primary")
+                            src_reject_btn = gr.Button("✕ Reject Source", variant="stop")
+                            src_unverify_btn = gr.Button("↺ Retain / Reset Unverified", variant="secondary")
+                        src_action_msg = gr.Markdown("")
+
+                    gr.Markdown("### Source Verification Audit History (SQLite)")
+                    res_history_html = gr.HTML()
 
                 # 5. SOP Document Preview
                 with gr.Column(visible=False) as page_preview:
                     with gr.Row():
                         gr.Markdown("## SOP Document Preview & Export")
                         prev_refresh = gr.Button("↻ Load Document", size="sm", variant="secondary", scale=0, min_width=170)
+                    gr.HTML(
+                        "<div class='safety-banner' style='margin-bottom:12px'>"
+                        "<strong>Disclaimer:</strong> AI-generated SOP content is draft operational guidance for qualified human review. "
+                        "It is not legal advice or clinical approval. Claims relying on <code>UNVERIFIED</code> sources require human verification."
+                        "</div>"
+                    )
                     prev_header_html = gr.HTML()
                     with gr.Row():
                         dl_md_btn = gr.Button("⬇ Export Markdown (.md)", variant="secondary")
@@ -820,6 +1046,12 @@ def build_ui(api: ApiClient) -> gr.Blocks:
                     with gr.Row():
                         gr.Markdown("## Validation & Safety Review")
                         rev_refresh = gr.Button("↻ Load Review Data", size="sm", variant="secondary", scale=0, min_width=170)
+                    gr.HTML(
+                        "<div class='safety-banner' style='margin-bottom:12px'>"
+                        "<strong>Disclaimer:</strong> AI-generated SOP content is not legal advice or clinical approval. "
+                        "Verify cited sources in the Research &amp; Evidence tab before approving."
+                        "</div>"
+                    )
                     rev_summary_html = gr.HTML()
                     with gr.Row():
                         with gr.Column(scale=2):
@@ -915,13 +1147,76 @@ def build_ui(api: ApiClient) -> gr.Blocks:
             fn=_load_monitor, inputs=[global_eid], outputs=[topbar_html, mon_progress, mon_agents_html, mon_logs_html, mon_escalations]
         )
 
+        research_outputs = [
+            res_kpis,
+            res_table_html,
+            src_select_dd,
+            src_url,
+            src_provision,
+            src_version,
+            src_jurisdiction,
+            src_pub_date,
+            src_not_landing,
+            src_legal_confirmed,
+            src_explicit_confirm,
+            res_history_html,
+        ]
+        source_form_outputs = [
+            src_url,
+            src_provision,
+            src_version,
+            src_jurisdiction,
+            src_pub_date,
+            src_not_landing,
+            src_legal_confirmed,
+            src_explicit_confirm,
+        ]
+
         global_eid.change(fn=_load_monitor, inputs=[global_eid], outputs=[topbar_html, mon_progress, mon_agents_html, mon_logs_html, mon_escalations])
-        global_eid.change(fn=_load_research, inputs=[global_eid], outputs=[res_kpis, res_table_html])
+        global_eid.change(fn=_load_research, inputs=[global_eid], outputs=research_outputs)
         global_eid.change(fn=_load_preview, inputs=[global_eid], outputs=[prev_header_html, prev_md, prev_citations_html, prev_checklists_html, prev_json])
         global_eid.change(fn=_load_review, inputs=[global_eid], outputs=[rev_summary_html, rev_rubric_html, rev_safety_html, rev_issues])
 
         mon_refresh.click(fn=_load_monitor, inputs=[global_eid], outputs=[topbar_html, mon_progress, mon_agents_html, mon_logs_html, mon_escalations])
-        res_refresh.click(fn=_load_research, inputs=[global_eid], outputs=[res_kpis, res_table_html])
+        res_refresh.click(fn=_load_research, inputs=[global_eid, src_select_dd], outputs=research_outputs)
+        src_select_dd.change(fn=_on_select_source, inputs=[global_eid, src_select_dd], outputs=source_form_outputs)
+
+        source_review_inputs = [
+            global_eid, src_select_dd, src_reviewer, src_notes, src_explicit_confirm,
+            src_url, src_provision, src_version, src_jurisdiction, src_pub_date,
+            src_not_landing, src_legal_confirmed,
+        ]
+
+        def _verify_source_btn(e, s, r, n, ec, u, p, v, j, d, nl, lc):
+            return _review_source(e, s, "verified", r, n, ec, u, p, v, j, d, nl, lc)
+
+        def _reject_source_btn(e, s, r, n, ec, u, p, v, j, d, nl, lc):
+            return _review_source(e, s, "rejected", r, n, ec, u, p, v, j, d, nl, lc)
+
+        def _unverify_source_btn(e, s, r, n, ec, u, p, v, j, d, nl, lc):
+            return _review_source(e, s, "unverified", r, n, ec, u, p, v, j, d, nl, lc)
+
+        src_verify_btn.click(
+            fn=_verify_source_btn,
+            inputs=source_review_inputs,
+            outputs=[src_action_msg],
+        ).then(fn=_load_research, inputs=[global_eid, src_select_dd], outputs=research_outputs).then(
+            fn=_load_preview, inputs=[global_eid], outputs=[prev_header_html, prev_md, prev_citations_html, prev_checklists_html, prev_json]
+        )
+        src_reject_btn.click(
+            fn=_reject_source_btn,
+            inputs=source_review_inputs,
+            outputs=[src_action_msg],
+        ).then(fn=_load_research, inputs=[global_eid, src_select_dd], outputs=research_outputs).then(
+            fn=_load_preview, inputs=[global_eid], outputs=[prev_header_html, prev_md, prev_citations_html, prev_checklists_html, prev_json]
+        )
+        src_unverify_btn.click(
+            fn=_unverify_source_btn,
+            inputs=source_review_inputs,
+            outputs=[src_action_msg],
+        ).then(fn=_load_research, inputs=[global_eid, src_select_dd], outputs=research_outputs).then(
+            fn=_load_preview, inputs=[global_eid], outputs=[prev_header_html, prev_md, prev_citations_html, prev_checklists_html, prev_json]
+        )
         prev_refresh.click(fn=_load_preview, inputs=[global_eid], outputs=[prev_header_html, prev_md, prev_citations_html, prev_checklists_html, prev_json])
         rev_refresh.click(fn=_load_review, inputs=[global_eid], outputs=[rev_summary_html, rev_rubric_html, rev_safety_html, rev_issues])
         hist_refresh.click(fn=_load_history, outputs=[hist_table_html, global_eid])

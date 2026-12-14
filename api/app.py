@@ -20,8 +20,12 @@ from schemas.api_models import (
     PipelineStatusResponse,
     ProjectCreateRequest,
     ProjectResponse,
+    ResearchSourceItem,
     SettingsResponse,
     SettingsUpdateRequest,
+    SourceUrlCheckRequest,
+    SourceVerificationRequest,
+    SourceVerificationResponse,
     ConnectionTestResponse,
 )
 from schemas.errors import PipelineError
@@ -116,6 +120,34 @@ def create_app(
         if not res:
             raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found")
         return res
+
+    @app.get("/api/pipeline/{execution_id}/sources", response_model=list[ResearchSourceItem])
+    def api_pipeline_sources(execution_id: str):
+        sources = svc.list_sources(execution_id)
+        if sources is None:
+            raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found")
+        return sources
+
+    @app.get("/api/pipeline/{execution_id}/sources/history")
+    def api_pipeline_source_history(execution_id: str):
+        hist = svc.get_source_history(execution_id)
+        if hist is None:
+            raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found")
+        return hist
+
+    @app.post("/api/pipeline/{execution_id}/sources/{source_id}/verify", response_model=SourceVerificationResponse)
+    def api_pipeline_verify_source(execution_id: str, source_id: str, req: SourceVerificationRequest):
+        try:
+            return svc.review_source(execution_id, source_id, req)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.post("/api/pipeline/{execution_id}/sources/{source_id}/url-check", response_model=ResearchSourceItem)
+    def api_pipeline_check_source_url(execution_id: str, source_id: str, req: SourceUrlCheckRequest):
+        try:
+            return svc.check_source_url(execution_id, source_id, req)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
     @app.post("/api/pipeline/{execution_id}/approve", response_model=HumanReviewResponse)
     def api_pipeline_approve(execution_id: str, req: HumanReviewRequest):

@@ -1,9 +1,10 @@
 import json
 from pathlib import Path
 
+from research.registry import normalize_source
 from schemas.errors import ValidationFailure
 from schemas.models import TaskSpec
-from validators.citation import check_citations
+from validators.citation import validate_citations_and_claims
 from validators.rubric import validate_chapter, validate_set
 from .base import BaseAgent
 
@@ -13,7 +14,6 @@ def _check_contradictions(chapters: list, planned_chapters: list) -> list[str]:
     plan_by_id = {c["id"]: c for c in planned_chapters}
     for ch in chapters:
         cid = ch.get("id", "?")
-        # Check for conflicting risk levels on identical conditions
         seen_conditions: dict[str, set[str]] = {}
         for row in ch.get("decision_table", []):
             cond = str(row.get("condition", "")).strip().lower()
@@ -25,7 +25,6 @@ def _check_contradictions(chapters: list, planned_chapters: list) -> list[str]:
         for cond, risks in seen_conditions.items():
             if len(risks) > 1:
                 contradictions.append(f"[{cid}] contradictory risk levels {sorted(risks)} for condition '{cond}'")
-        # Check planned source_ids overlap if specified
         planned = plan_by_id.get(cid, {})
         if planned.get("roles") and not ch.get("steps"):
             contradictions.append(f"[{cid}] planned roles exist but chapter has no procedure steps")
@@ -37,7 +36,8 @@ class ValidationAgent(BaseAgent):
     role = "Validation Agent"
     responsibilities = [
         "Validate each chapter against the rubric",
-        "Verify citation traceability",
+        "Verify citation traceability and claim support",
+        "Flag unverified citations, missing provisions, and unsupported claims",
         "Check completeness and contradictions",
         "Return actionable feedback for failed sections",
     ]
@@ -52,7 +52,8 @@ class ValidationAgent(BaseAgent):
         chapters = deps["generation"]["chapters"]
         planned_chapters = deps["architect"]["chapters"]
         plan_ids = [c["id"] for c in planned_chapters]
-        registry = deps["research"]["sources"]
+        raw_registry = task.input_context.get("persisted_sources") or deps["research"]["sources"]
+        registry = [normalize_source(s) for s in raw_registry]
         reg_ids = {s["source_id"] for s in registry}
 
         results, feedback = [], []
@@ -68,8 +69,14 @@ class ValidationAgent(BaseAgent):
 
         set_errs = validate_set(chapters, plan_ids)
         feedback += set_errs
-        cit_errs, trace = check_citations(chapters, reg_ids)
+
+        cit_res = validate_citations_and_claims(chapters, registry)
+        cit_errs = cit_res["errors"]
+        cit_warnings = cit_res["warnings"]
+        trace = cit_res["trace"]
+        claim_trace = cit_res["claim_trace"]
         feedback += cit_errs
+
         contradictions = _check_contradictions(chapters, planned_chapters)
         feedback += contradictions
 
@@ -81,7 +88,14 @@ class ValidationAgent(BaseAgent):
                     feedback.append(f"[{f.get('chapter_id', '?')}] SAFETY {f['rule']}: {f['detail']}")
 
         total_weight = max(1, rubric_checks + 3)
-        penalty = (rubric_checks - rubric_passed) + len(set_errs) + len(cit_errs) + len(contradictions) + (2 * safety["critical_count"]) + (0.5 * safety.get("major_count", 0))
+        penalty = (
+            (rubric_checks - rubric_passed)
+            + len(set_errs)
+            + len(cit_errs)
+            + len(contradictions)
+            + (2 * safety["critical_count"])
+            + (0.5 * safety.get("major_count", 0))
+        )
         score = round(max(0.0, 100.0 * (1.0 - min(penalty, total_weight) / total_weight)), 1)
         if not feedback and safety.get("major_count", 0) == 0:
             score = 100.0
@@ -93,10 +107,13 @@ class ValidationAgent(BaseAgent):
             "rubric_results": results,
             "missing_requirements": set_errs,
             "citation_problems": cit_errs,
+            "citation_warnings": cit_warnings,
+            "claim_traceability": claim_trace,
             "safety_flags": safety_flags,
             "contradictions": contradictions,
             "feedback": feedback,
             "unverified_sources": unverified,
+            "disclaimer": "AI-generated SOP content is not legal advice or clinical approval.",
         }
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -119,8 +136,15 @@ class ValidationAgent(BaseAgent):
             "rubric_results": results,
             "missing_requirements": set_errs,
             "citation_problems": cit_errs,
+            "citation_warnings": cit_warnings,
+            "claim_traceability": claim_trace,
             "safety_flags": safety_flags,
             "contradictions": contradictions,
             "feedback": feedback,
         }
-        return out, [], {"chapters_checked": len(chapters), "feedback_items": 0, "validation_score": score}
+        return out, [], {
+            "chapters_checked": len(chapters),
+            "feedback_items": 0,
+            "citation_warnings": len(cit_warnings),
+            "validation_score": score,
+        }

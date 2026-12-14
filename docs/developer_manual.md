@@ -18,14 +18,18 @@ retryable failures and `ProviderConfigError` for bad configuration.
 Edit `validators/safety_patterns.py` (`TEXT_RULES` for phrases, `check_chapter_structure` for structure) and
 add a test in `tests/test_validators.py`.
 
-## Add sources
-Add entries to `research/source_registry.json` only from real sources, with `status: "unverified"` until a
-human has checked the exact provision and URL.
+## Strict Citation Policy & Adding Sources
+- Add entries to `research/source_registry.json` only from real primary/authoritative sources, always with `status: "unverified"` until an authorised human reviewer confirms the exact provision, direct deep document URL, and (for `legal` sources) jurisdiction, currency, and legal applicability.
+- Never fabricate titles, dates, URLs, provisions, or citations. Use `null` or explicit placeholders (`TO_BE_CONFIRMED_BY_HUMAN_REVIEWER` / `TO_BE_CONFIRMED_BY_COUNSEL`) when unavailable.
+- AI-discovered sources (`research/registry.py::build_discovered_source`) always default to `"unverified"`. Any AI-proposed provision is stored in `suggested_provision` and never satisfies confirmed `provision`.
+- URL checks (`record_url_check` / `POST /api/pipeline/{id}/sources/{source_id}/url-check`) record accessibility metadata only and never alter `verification_status`.
+- Homepage/landing URLs (`is_homepage_or_landing_url`) cannot be verified as deep document URLs.
+- Only `actor_type="human"` through `verify_or_reject_source` / `StateManager.update_source_verification` / `POST /api/pipeline/{id}/sources/{source_id}/verify` can transition a source to `"verified"` or `"rejected"`. Every change is appended to `source_verification_history` in SQLite and preserved across retries and resumes.
+- Citation and claim validation lives in `validators/citation.py::validate_citations_and_claims`, which emits validation warnings for unverified sources, missing provisions, homepage URLs, unsupported claims, missing citations, and non-legal guidance cited for legal claims.
 
 ## Replacing the stdlib schema layer with Pydantic
 All validation passes through `schemas/validation.py::validate_against` and the dataclasses in
-`schemas/models.py`. Replace those two modules; agents only use `validate_against`/`parse_llm_json`.
+`schemas/models.py` (while REST contracts live in `schemas/api_models.py`). Replace those modules if needed; agents only use `validate_against`/`parse_llm_json`.
 
 ## Conventions
-Pure-stdlib + Jinja2; no timestamps in generated documents (determinism); every manager decision goes to the
-`events` table; keep agents free of provider-specific code.
+Pure-stdlib + Jinja2/FastAPI/Gradio; no timestamps in generated `SOP.md` when no human source verification events exist (determinism); every manager decision goes to `events` and every source decision goes to `source_verification_history`; keep agents free of provider-specific code.

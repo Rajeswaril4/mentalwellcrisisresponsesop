@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+from research.registry import normalize_source
 from schemas.errors import ReleaseBlocked
 from schemas.models import TaskSpec
 from .base import BaseAgent
@@ -11,9 +12,9 @@ class ReleaseAgent(BaseAgent):
     role = "Release Manager"
     responsibilities = [
         "Verify acceptance criteria and deliverables",
-        "Check test results and safety findings",
+        "Check test results, citation verification status, and safety findings",
         "Generate the release report",
-        "Block release if a critical check fails",
+        "Block release if a critical check fails or a chapter cites a rejected source",
     ]
     output_schema = {"release_approved": "bool", "checks": "list[dict]"}
 
@@ -64,11 +65,25 @@ class ReleaseAgent(BaseAgent):
             ):
                 chk(f"Documentation present: {docf}", "PASS" if (sdir / docf).exists() else "FAIL")
 
-        unv = deps["validation"]["unverified_sources"]
+        persisted = task.input_context.get("persisted_sources")
+        if persisted:
+            norm = [normalize_source(s) for s in persisted]
+            cited_ids = {r for c in chapters for r in c.get("references", [])}
+            rejected_cited = sorted(s["source_id"] for s in norm if s["source_id"] in cited_ids and s["status"] == "rejected")
+            unv = sorted(s["source_id"] for s in norm if s["status"] != "verified")
+        else:
+            rejected_cited = []
+            unv = deps["validation"]["unverified_sources"]
+
+        chk(
+            "No rejected sources cited",
+            "FAIL" if rejected_cited else "PASS",
+            f"rejected cited: {', '.join(rejected_cited)}" if rejected_cited else "",
+        )
         chk(
             "Sources verified by a human",
             "WARN" if unv else "PASS",
-            f"unverified: {', '.join(unv)}" if unv else "",
+            f"unverified: {', '.join(unv)}" if unv else "all sources human-verified",
         )
         approved = not any(c["status"] == "FAIL" for c in checks)
         lines = [
@@ -83,6 +98,7 @@ class ReleaseAgent(BaseAgent):
         lines += [
             "",
             "Release means the draft may go to qualified human reviewers. It is not an operational approval.",
+            "AI-generated SOP content is not legal advice or clinical approval.",
         ]
         (self.output_dir / "release_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -90,7 +106,14 @@ class ReleaseAgent(BaseAgent):
             rel_dir = Path(structured_dir) / "release"
             rel_dir.mkdir(parents=True, exist_ok=True)
             (rel_dir / "release_report.json").write_text(
-                json.dumps({"release_approved": approved, "checks": checks}, indent=2),
+                json.dumps(
+                    {
+                        "release_approved": approved,
+                        "checks": checks,
+                        "disclaimer": "AI-generated SOP content is not legal advice or clinical approval.",
+                    },
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
 

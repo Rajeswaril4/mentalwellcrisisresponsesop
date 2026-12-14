@@ -16,10 +16,12 @@ def test_init_db_seeds_projects_and_runs_migrations():
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
         projects = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
         scenarios = conn.execute("SELECT COUNT(*) FROM scenarios").fetchone()[0]
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         conn.close()
-        assert versions == [1, 2]
+        assert versions == [1, 2, 3]
         assert projects == 3
         assert scenarios == 3
+        assert "source_verification_history" in tables
 
 
 def test_migrations_are_idempotent():

@@ -10,6 +10,12 @@ from pathlib import Path
 
 from config import ROOT
 from database.migrations import apply_migrations
+from research.registry import (
+    flags_for,
+    normalize_source,
+    record_url_check,
+    verify_or_reject_source,
+)
 from schemas.errors import InvalidTransition, PipelineError
 from schemas.models import ALLOWED_TRANSITIONS, TaskState
 
@@ -308,37 +314,305 @@ class StateManager:
         return self._all("SELECT * FROM escalations WHERE run_id=? ORDER BY id", (run_id,))
 
     # ---- research / validation / documents / releases / settings -------------------------
+    @staticmethod
+    def _row_to_registry_dict(row: dict) -> dict:
+        return normalize_source(
+            {
+                "source_id": row["source_id"],
+                "title": row["title"],
+                "organization": row["organization"],
+                "publication_date": row.get("publication_date"),
+                "publication_year": row.get("publication_year"),
+                "document_version": row.get("document_version"),
+                "jurisdiction": row.get("jurisdiction"),
+                "url": row.get("url"),
+                "url_is_landing_page": bool(row.get("url_is_landing_page", 0)),
+                "provision": row.get("provision"),
+                "suggested_provision": row.get("suggested_provision"),
+                "related_claims": json.loads(row.get("related_claims_json") or "[]"),
+                "status": row.get("verification_status", "unverified"),
+                "source_type": row.get("evidence_type", "guidance"),
+                "reviewer_name": row.get("reviewer_name"),
+                "verified_at": row.get("verified_at"),
+                "review_notes": row.get("review_notes"),
+                "discovered_by": row.get("discovered_by") or "registry",
+                "legal_review_confirmed": bool(row.get("legal_review_confirmed", 0)),
+                "legal_currency_notes": row.get("legal_currency_notes"),
+                "url_check_status": row.get("url_check_status"),
+                "url_checked_at": row.get("url_checked_at"),
+                "notes": row.get("notes") or "",
+            }
+        )
+
     def save_research_sources(self, execution_id: str, sources: list[dict], flags: list[dict]) -> None:
         flags_by_id: dict[str, list[str]] = {}
         for f in flags:
             flags_by_id.setdefault(f["source_id"], []).append(f["flag"])
+        now = _now()
         with self._lock:
-            self._exec("DELETE FROM research_sources WHERE execution_id=?", (execution_id,))
-            for s in sources:
-                sid = s["source_id"]
-                self._exec(
-                    """
-                    INSERT INTO research_sources (
-                      execution_id, source_id, title, organization, publication_date,
-                      url, provision, verification_status, evidence_type, flags_json
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        execution_id,
-                        sid,
-                        s["title"],
-                        s["organization"],
-                        s["publication_date"],
-                        s["url"],
-                        s["provision"],
-                        s.get("status", "unverified"),
-                        s.get("source_type", "guidance"),
-                        json.dumps(flags_by_id.get(sid, [])),
-                    ),
+            existing_rows = {r["source_id"]: r for r in self.list_research_sources(execution_id)}
+            seen_history = {
+                r["source_id"]
+                for r in self._all(
+                    "SELECT DISTINCT source_id FROM source_verification_history WHERE execution_id=?",
+                    (execution_id,),
                 )
+            }
+            for s in sources:
+                norm = normalize_source(s)
+                sid = norm["source_id"]
+                ex = existing_rows.get(sid)
+                # Preserve existing human verification decisions across retries/resumes
+                if ex is not None and (
+                    ex.get("verification_status") in ("verified", "rejected") or bool(ex.get("reviewer_name"))
+                ):
+                    preserved = self._row_to_registry_dict(ex)
+                    self._exec(
+                        "UPDATE research_sources SET flags_json=? WHERE id=?",
+                        (json.dumps(preserved["flags"]), ex["id"]),
+                    )
+                    continue
+
+                # Never allow pipeline/agent saves to promote a source to 'verified'
+                if norm["status"] == "verified":
+                    norm["status"] = "unverified"
+                    norm["reviewer_name"] = None
+                    norm["verified_at"] = None
+                merged_flags = list(dict.fromkeys(flags_by_id.get(sid, []) + flags_for(norm)))
+
+                if ex is not None:
+                    self._exec(
+                        """
+                        UPDATE research_sources SET
+                          title=?, organization=?, publication_date=?, publication_year=?,
+                          document_version=?, jurisdiction=?, url=?, url_is_landing_page=?,
+                          provision=?, suggested_provision=?, related_claims_json=?,
+                          verification_status=?, evidence_type=?, flags_json=?,
+                          discovered_by=?, notes=?
+                        WHERE id=?
+                        """,
+                        (
+                            norm["title"] or "",
+                            norm["organization"] or "",
+                            norm["publication_date"] or "",
+                            norm["publication_year"],
+                            norm["document_version"],
+                            norm["jurisdiction"],
+                            norm["url"] or "",
+                            1 if norm["url_is_landing_page"] else 0,
+                            norm["provision"] or "",
+                            norm["suggested_provision"],
+                            json.dumps(norm["related_claims"]),
+                            norm["status"],
+                            norm["source_type"],
+                            json.dumps(merged_flags),
+                            norm["discovered_by"],
+                            norm["notes"],
+                            ex["id"],
+                        ),
+                    )
+                else:
+                    self._exec(
+                        """
+                        INSERT INTO research_sources (
+                          execution_id, source_id, title, organization, publication_date,
+                          publication_year, document_version, jurisdiction, url, url_is_landing_page,
+                          provision, suggested_provision, related_claims_json, verification_status,
+                          evidence_type, flags_json, reviewer_name, verified_at, review_notes,
+                          discovered_by, legal_review_confirmed, legal_currency_notes,
+                          url_check_status, url_checked_at, notes
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            execution_id,
+                            sid,
+                            norm["title"] or "",
+                            norm["organization"] or "",
+                            norm["publication_date"] or "",
+                            norm["publication_year"],
+                            norm["document_version"],
+                            norm["jurisdiction"],
+                            norm["url"] or "",
+                            1 if norm["url_is_landing_page"] else 0,
+                            norm["provision"] or "",
+                            norm["suggested_provision"],
+                            json.dumps(norm["related_claims"]),
+                            norm["status"],
+                            norm["source_type"],
+                            json.dumps(merged_flags),
+                            None,
+                            None,
+                            None,
+                            norm["discovered_by"],
+                            0,
+                            norm["legal_currency_notes"],
+                            norm["url_check_status"],
+                            norm["url_checked_at"],
+                            norm["notes"],
+                        ),
+                    )
+                if sid not in seen_history:
+                    self._exec(
+                        """
+                        INSERT INTO source_verification_history (
+                          execution_id, source_id, previous_status, new_status, changed_by,
+                          actor_type, reason, provision, url, changed_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            execution_id,
+                            sid,
+                            None,
+                            norm["status"],
+                            norm["discovered_by"],
+                            "pipeline",
+                            "Initial source registration (unverified pending human review)",
+                            norm["provision"] or "",
+                            norm["url"] or "",
+                            now,
+                        ),
+                    )
+                    seen_history.add(sid)
+
+    def update_source_verification(
+        self,
+        execution_id: str,
+        source_id: str,
+        new_status: str,
+        reviewer_name: str,
+        review_notes: str = "",
+        actor_type: str = "human",
+        **kwargs,
+    ) -> dict:
+        with self._lock:
+            rows = self._all(
+                "SELECT * FROM research_sources WHERE execution_id=? AND source_id=? ORDER BY id LIMIT 1",
+                (execution_id, source_id),
+            )
+            if not rows:
+                raise LookupError(f"Source '{source_id}' not found for execution '{execution_id}'")
+            row = rows[0]
+            prev_status = row["verification_status"]
+            current = self._row_to_registry_dict(row)
+            updated = verify_or_reject_source(
+                current,
+                new_status=new_status,
+                reviewer_name=reviewer_name,
+                review_notes=review_notes,
+                actor_type=actor_type,
+                **kwargs,
+            )
+            self._exec(
+                """
+                UPDATE research_sources SET
+                  url=?, url_is_landing_page=?, provision=?, publication_date=?,
+                  publication_year=?, document_version=?, jurisdiction=?,
+                  related_claims_json=?, verification_status=?, flags_json=?,
+                  reviewer_name=?, verified_at=?, review_notes=?,
+                  legal_review_confirmed=?, legal_currency_notes=?
+                WHERE id=?
+                """,
+                (
+                    updated["url"] or "",
+                    1 if updated["url_is_landing_page"] else 0,
+                    updated["provision"] or "",
+                    updated["publication_date"] or "",
+                    updated["publication_year"],
+                    updated["document_version"],
+                    updated["jurisdiction"],
+                    json.dumps(updated["related_claims"]),
+                    updated["status"],
+                    json.dumps(updated["flags"]),
+                    updated["reviewer_name"],
+                    updated["verified_at"],
+                    updated["review_notes"],
+                    1 if updated["legal_review_confirmed"] else 0,
+                    updated["legal_currency_notes"],
+                    row["id"],
+                ),
+            )
+            self._exec(
+                """
+                INSERT INTO source_verification_history (
+                  execution_id, source_id, previous_status, new_status, changed_by,
+                  actor_type, reason, provision, url, changed_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    execution_id,
+                    source_id,
+                    prev_status,
+                    updated["status"],
+                    updated["reviewer_name"],
+                    actor_type,
+                    updated["review_notes"] or f"Status set to {updated['status']}",
+                    updated["provision"] or "",
+                    updated["url"] or "",
+                    updated["verified_at"],
+                ),
+            )
+            return updated
+
+    def record_source_url_check(
+        self,
+        execution_id: str,
+        source_id: str,
+        accessible: bool,
+        http_status: int | None = None,
+        detail: str = "",
+    ) -> dict:
+        with self._lock:
+            rows = self._all(
+                "SELECT * FROM research_sources WHERE execution_id=? AND source_id=? ORDER BY id LIMIT 1",
+                (execution_id, source_id),
+            )
+            if not rows:
+                raise LookupError(f"Source '{source_id}' not found for execution '{execution_id}'")
+            row = rows[0]
+            current = self._row_to_registry_dict(row)
+            checked = record_url_check(current, accessible=accessible, http_status=http_status, detail=detail)
+            self._exec(
+                "UPDATE research_sources SET url_check_status=?, url_checked_at=?, flags_json=? WHERE id=?",
+                (checked["url_check_status"], checked["url_checked_at"], json.dumps(checked["flags"]), row["id"]),
+            )
+            self._exec(
+                """
+                INSERT INTO source_verification_history (
+                  execution_id, source_id, previous_status, new_status, changed_by,
+                  actor_type, reason, provision, url, changed_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    execution_id,
+                    source_id,
+                    checked["status"],
+                    checked["status"],
+                    "url_check",
+                    "url_check",
+                    f"URL check recorded ({checked['url_check_status']}); verification status unchanged",
+                    checked["provision"] or "",
+                    checked["url"] or "",
+                    checked["url_checked_at"],
+                ),
+            )
+            return checked
 
     def list_research_sources(self, execution_id: str) -> list[dict]:
         return self._all("SELECT * FROM research_sources WHERE execution_id=? ORDER BY id", (execution_id,))
+
+    def list_research_sources_as_registry_dicts(self, execution_id: str) -> list[dict]:
+        return [self._row_to_registry_dict(r) for r in self.list_research_sources(execution_id)]
+
+    def list_source_verification_history(self, execution_id: str, source_id: str | None = None) -> list[dict]:
+        if source_id:
+            return self._all(
+                "SELECT * FROM source_verification_history WHERE execution_id=? AND source_id=? ORDER BY id",
+                (execution_id, source_id),
+            )
+        return self._all(
+            "SELECT * FROM source_verification_history WHERE execution_id=? ORDER BY id",
+            (execution_id,),
+        )
 
     def save_validation_report(self, execution_id: str, report: dict) -> None:
         with self._lock:
@@ -347,9 +621,10 @@ class StateManager:
                 """
                 INSERT INTO validation_reports (
                   execution_id, validation_score, passed, rubric_results_json,
-                  missing_requirements_json, citation_problems_json, safety_flags_json,
+                  missing_requirements_json, citation_problems_json, citation_warnings_json,
+                  claim_traceability_json, unverified_sources_json, safety_flags_json,
                   contradictions_json, feedback_json, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     execution_id,
@@ -358,6 +633,9 @@ class StateManager:
                     json.dumps(report.get("rubric_results", [])),
                     json.dumps(report.get("missing_requirements", [])),
                     json.dumps(report.get("citation_problems", [])),
+                    json.dumps(report.get("citation_warnings", [])),
+                    json.dumps(report.get("claim_traceability", [])),
+                    json.dumps(report.get("unverified_sources", [])),
                     json.dumps(report.get("safety_flags", [])),
                     json.dumps(report.get("contradictions", [])),
                     json.dumps(report.get("feedback", [])),

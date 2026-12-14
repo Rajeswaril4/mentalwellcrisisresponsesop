@@ -34,5 +34,14 @@
 {% endfor %}
 
 {% endif %}
-**Sources:** {% for sid in ch.references %}{{ sid }} ({{ sources[sid].status }}){{ ", " if not loop.last }}{% endfor %}
+{% if ch.get("claims") %}
+### Claim traceability
 
+| Claim ID | Type | Claim | Sources | Verification Status | Human Review |
+|----------|------|-------|---------|---------------------|--------------|
+{% for cl in ch.claims %}
+| {{ cl.claim_id }} | {{ cl.claim_type | default("guidance") }} | {{ cl.claim_text }} | {{ cl.source_ids | join(", ") }} | {% for sid in cl.source_ids %}{{ sid }}={{ sources[sid].status | upper if sid in sources else "UNKNOWN" }}{{ "; " if not loop.last }}{% endfor %} | {{ "Required (unverified source)" if cl.requires_human_review else "Confirmed" }} |
+{% endfor %}
+
+{% endif %}
+**Sources:** {% for sid in ch.references %}{{ sid }} ({{ sources[sid].status | upper if sid in sources else "UNKNOWN" }}{% if sid in sources and sources[sid].status != "verified" %} — requires human review{% endif %}){{ ", " if not loop.last }}{% endfor %}
