@@ -1,0 +1,34 @@
+# {{ title }}
+
+> **STATUS: DRAFT OPERATIONAL GUIDANCE. REQUIRES QUALIFIED HUMAN REVIEW.**
+> This document is generated for a **synthetic scenario**. It is not an emergency response service,
+> contains no diagnostic or treatment guidance, and does not assert jurisdiction-specific legal obligations.
+> If someone may be in immediate danger, follow your organisation's emergency procedure and local emergency arrangements.
+
+**Organisation (synthetic):** {{ scenario.name }}
+**Organisation type:** {{ scenario.organisation_type }}
+**Jurisdiction:** {{ scenario.jurisdiction }}
+**Roles:** {{ scenario.roles | join(", ") }}
+
+## Contents
+
+{% for ch in chapters %}
+{{ loop.index }}. {{ ch.title }}
+{% endfor %}
+
+---
+
+{% for rendered in rendered_chapters %}
+{{ rendered }}
+---
+
+{% endfor %}
+## Source register
+
+| ID | Title | Organisation | Date | Provision | URL | Status |
+|----|-------|--------------|------|-----------|-----|--------|
+{% for s in sources_list %}
+| {{ s.source_id }} | {{ s.title }} | {{ s.organization }} | {{ s.publication_date }} | {{ s.provision }} | {{ s.url }} | {{ s.status }} |
+{% endfor %}
+
+Entries marked `unverified` must be confirmed by a human reviewer (exact provision, page and deep URL) before any claim relies on them.

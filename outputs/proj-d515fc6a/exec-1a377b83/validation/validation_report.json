@@ -1,0 +1,57 @@
+{
+  "validation_score": 100.0,
+  "passed": true,
+  "rubric_results": [
+    {
+      "chapter_id": "purpose_scope",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "roles",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "recognition",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "triage",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "escalation",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "handoff",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "privacy",
+      "errors": [],
+      "passed": true
+    },
+    {
+      "chapter_id": "review",
+      "errors": [],
+      "passed": true
+    }
+  ],
+  "missing_requirements": [],
+  "citation_problems": [],
+  "safety_flags": [],
+  "contradictions": [],
+  "feedback": [],
+  "unverified_sources": [
+    "SRC-IN-MHCA2017",
+    "SRC-SAMHSA-CRISIS",
+    "SRC-WHO-MHGAP",
+    "SRC-WHO-PREVENT"
+  ]
+}

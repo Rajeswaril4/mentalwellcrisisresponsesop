@@ -1,0 +1,728 @@
+"""Backend service layer orchestrating projects, async pipeline runs, reviews, documents, and settings."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from agents import AGENT_CLASSES
+from config import load_config, resolve_path
+from database.init_db import init_db
+from orchestrator import AgentManager, StateManager
+from orchestrator.dependency_graph import DependencyGraph
+from orchestrator.scenario import validate_scenario
+from orchestrator.workflow import WORKFLOW
+from providers import create_provider
+from schemas.api_models import (
+    AgentStatusItem,
+    DashboardSummaryResponse,
+    DocumentDetailResponse,
+    ExecutionLogItem,
+    HealthResponse,
+    HumanReviewRequest,
+    HumanReviewResponse,
+    PipelineResultsResponse,
+    PipelineRunRequest,
+    PipelineStartResponse,
+    PipelineStatusResponse,
+    ProjectCreateRequest,
+    ProjectResponse,
+    ResearchSourceItem,
+    SettingsResponse,
+    SettingsUpdateRequest,
+    ValidationReportResponse,
+    ConnectionTestResponse,
+)
+
+AGENT_NAMES = {cls.agent_id: cls.role for cls in AGENT_CLASSES.values()}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class PipelineService:
+    """Thread-safe backend service backing FastAPI endpoints."""
+
+    def __init__(self, config: dict | None = None, db_path: str | Path | None = None, output_root: str | Path | None = None):
+        self.base_config = copy.deepcopy(config or load_config())
+        if db_path is not None:
+            self.base_config["paths"]["db"] = str(db_path)
+        if output_root is not None:
+            self.base_config["paths"]["outputs"] = str(output_root)
+
+        resolved_db = resolve_path(self.base_config["paths"]["db"])
+        init_db(resolved_db)
+        self.state = StateManager(resolved_db)
+        self.output_root = resolve_path(self.base_config["paths"]["outputs"])
+        self.output_root.mkdir(parents=True, exist_ok=True)
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pipeline-worker")
+        self._futures_lock = threading.Lock()
+        self._futures: dict[str, Any] = {}
+
+        g = DependencyGraph()
+        for k, _, d in WORKFLOW:
+            g.add(k, d)
+        self._levels = g.levels()
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False)
+        self.state.close()
+
+    def _effective_config(self) -> dict:
+        cfg = copy.deepcopy(self.base_config)
+        saved = self.state.get_settings()
+        if "provider" in saved:
+            cfg["provider"] = "gemini" if saved["provider"] == "openai" else saved["provider"]
+        if "model" in saved:
+            cfg["gemini"]["model"] = saved["model"]
+        if "api_key_env" in saved:
+            cfg["gemini"]["api_key_env"] = "GEMINI_API_KEY" if saved["api_key_env"] == "OPENAI_API_KEY" else saved["api_key_env"]
+        if "mock_mode" in saved:
+            cfg["mock_mode"] = bool(saved["mock_mode"])
+        if "retry_max_attempts" in saved:
+            cfg["retry"]["max_attempts"] = int(saved["retry_max_attempts"])
+        if "retry_backoff_seconds" in saved:
+            cfg["retry"]["backoff_seconds"] = float(saved["retry_backoff_seconds"])
+        if "logging_level" in saved:
+            cfg["logging_level"] = saved["logging_level"]
+        if "qa_run_tests" in saved:
+            cfg["qa"]["run_tests"] = bool(saved["qa_run_tests"])
+        return cfg
+
+    # ---- Projects ------------------------------------------------------------------------
+    def create_project(self, req: ProjectCreateRequest) -> ProjectResponse:
+        row = self.state.create_project(req.model_dump())
+        return self._project_to_model(row)
+
+    def list_projects(self) -> list[ProjectResponse]:
+        return [self._project_to_model(r) for r in self.state.list_projects()]
+
+    def get_project(self, project_id: str) -> ProjectResponse | None:
+        row = self.state.get_project(project_id)
+        return self._project_to_model(row) if row else None
+
+    @staticmethod
+    def _project_to_model(row: dict) -> ProjectResponse:
+        return ProjectResponse(
+            project_id=row["project_id"],
+            project_name=row["project_name"],
+            sop_title=row["sop_title"],
+            organization_type=row["organization_type"],
+            target_audience=row["target_audience"],
+            jurisdiction=row["jurisdiction"],
+            sop_scope=row["sop_scope"],
+            required_chapters=json.loads(row["required_chapters_json"] or "[]"),
+            additional_requirements=row.get("additional_requirements") or "",
+            roles=json.loads(row["roles_json"] or "[]"),
+            provider=row["provider"],
+            model=row["model"],
+            output_format=row["output_format"],
+            mock_mode=bool(row["mock_mode"]),
+            synthetic=True,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # ---- Pipeline execution --------------------------------------------------------------
+    def start_pipeline(self, req: PipelineRunRequest) -> PipelineStartResponse:
+        proj = self.state.get_project(req.project_id)
+        if not proj:
+            raise LookupError(f"Unknown project_id '{req.project_id}'")
+
+        cfg = self._effective_config()
+        mock_mode = req.mock_mode if req.mock_mode is not None else bool(proj["mock_mode"])
+        provider_name = "mock" if mock_mode else (req.provider or proj["provider"] or cfg["provider"])
+        if provider_name == "openai":
+            provider_name = "gemini"
+        model = req.model or proj["model"] or ("mock-deterministic-v1" if provider_name == "mock" else cfg["gemini"]["model"])
+        if provider_name == "gemini" and model in ("mock-deterministic-v1", "gpt-4o-mini", ""):
+            model = cfg["gemini"]["model"]
+        if provider_name == "mock" and not model:
+            model = "mock-deterministic-v1"
+
+        scenario = json.loads(proj["scenario_json"])
+        scenario["synthetic"] = True
+        scenario.setdefault("sop_title", proj["sop_title"])
+        scenario.setdefault("required_chapters", json.loads(proj["required_chapters_json"] or "[]"))
+        validate_scenario(scenario)
+
+        cfg["qa"]["run_tests"] = bool(req.run_tests)
+        execution_id = f"exec-{uuid.uuid4().hex[:8]}"
+
+        # Pre-create the run row immediately so status polling works right away
+        self.state.create_run(
+            execution_id,
+            proj["project_id"],
+            scenario,
+            provider_name,
+            model,
+            cfg,
+            sop_title=proj["sop_title"],
+            mock_mode=mock_mode,
+            require_human_review=req.require_human_approval,
+        )
+        self.state.add_execution_log(
+            execution_id,
+            "INFO",
+            "Pipeline execution queued",
+            details={"project_id": proj["project_id"], "provider": provider_name, "mock_mode": mock_mode},
+        )
+
+        # Register tasks immediately in PENDING state for immediate UI visibility
+        provider = create_provider(provider_name, cfg, model=model, mock_mode=mock_mode)
+        mgr = AgentManager(provider, self.state, cfg, output_root=self.output_root)
+        mgr.structured_dir = self.output_root / proj["project_id"] / execution_id
+        for spec in mgr.plan(scenario, project_id=proj["project_id"], require_human_review=req.require_human_approval):
+            self.state.register_task(execution_id, spec, spec.dependencies)
+
+        fut = self._executor.submit(
+            self._run_worker,
+            mgr,
+            scenario,
+            execution_id,
+            True,  # resume=True because we pre-created the run row in PENDING
+            proj["project_id"],
+            req.require_human_approval,
+        )
+        with self._futures_lock:
+            self._futures[execution_id] = fut
+
+        return PipelineStartResponse(
+            execution_id=execution_id,
+            project_id=proj["project_id"],
+            status="RUNNING",
+            provider=provider_name,
+            model=model,
+            mock_mode=mock_mode,
+            message="Pipeline execution started asynchronously.",
+        )
+
+    def _run_worker(
+        self,
+        mgr: AgentManager,
+        scenario: dict,
+        execution_id: str,
+        resume: bool,
+        project_id: str,
+        require_human_review: bool,
+    ) -> None:
+        try:
+            mgr.run(
+                scenario,
+                run_id=execution_id,
+                resume=resume,
+                project_id=project_id,
+                require_human_review=require_human_review,
+            )
+        except Exception as e:
+            self.state.add_execution_log(execution_id, "ERROR", f"Unhandled pipeline worker error: {e}")
+            self.state.set_run_status(execution_id, "FAILED", finished=True)
+
+    def wait_for_execution(self, execution_id: str, timeout: float = 30.0) -> None:
+        """Helper mainly for synchronous tests."""
+        with self._futures_lock:
+            fut = self._futures.get(execution_id)
+        if fut is not None:
+            fut.result(timeout=timeout)
+
+    def get_status(self, execution_id: str) -> PipelineStatusResponse | None:
+        run = self.state.get_run(execution_id)
+        if not run:
+            return None
+        agents = self.get_agents(execution_id) or []
+        approved = sum(1 for a in agents if a.state == "APPROVED")
+        total = len(agents) or len(WORKFLOW)
+        progress = int(100 * approved / max(total, 1))
+        duration_s = 0.0
+        try:
+            end = datetime.fromisoformat(run["finished_at"]) if run["finished_at"] else datetime.now(timezone.utc)
+            duration_s = round(max(0.0, (end - datetime.fromisoformat(run["started_at"])).total_seconds()), 2)
+        except Exception:
+            pass
+        return PipelineStatusResponse(
+            execution_id=execution_id,
+            project_id=run["project_id"],
+            sop_title=run.get("sop_title") or "",
+            status=run["status"],
+            provider=run["provider"],
+            model=run["model"],
+            mock_mode=bool(run.get("mock_mode", 1)),
+            human_review_status=run.get("human_review_status") or "PENDING",
+            progress_percent=progress,
+            approved_tasks=approved,
+            total_tasks=total,
+            started_at=run["started_at"],
+            finished_at=run.get("finished_at"),
+            duration_s=duration_s,
+            agents=agents,
+            escalations=self.state.list_escalations(execution_id),
+        )
+
+    def get_agents(self, execution_id: str) -> list[AgentStatusItem] | None:
+        run = self.state.get_run(execution_id)
+        if not run:
+            return None
+        items: list[AgentStatusItem] = []
+        for t in self.state.list_tasks(execution_id):
+            errors = json.loads(t["errors_json"] or "[]")
+            if t["state"] == "APPROVED":
+                errors = []
+            val_json = json.loads(t["validation_json"] or "{}")
+            attempts = int(t["attempts"] or 0)
+            items.append(
+                AgentStatusItem(
+                    task_id=t["task_id"],
+                    agent_id=t["agent_id"],
+                    agent_name=AGENT_NAMES.get(t["agent_id"], t["agent_id"]),
+                    state=t["state"],
+                    stage=self._levels.get(t["task_id"], 0),
+                    start_time=t.get("start_time"),
+                    completion_time=t.get("completion_time"),
+                    duration_s=round(float(t.get("duration_s") or 0.0), 4),
+                    attempts=attempts,
+                    retry_count=max(0, attempts - 1),
+                    depends_on=json.loads(t["depends_on"] or "[]"),
+                    validation_result=t.get("validation_result") or "",
+                    validation_details=val_json,
+                    errors=errors,
+                    tokens=int(t.get("prompt_tokens") or 0) + int(t.get("completion_tokens") or 0),
+                )
+            )
+        return items
+
+    def get_logs(self, execution_id: str) -> list[ExecutionLogItem] | None:
+        run = self.state.get_run(execution_id)
+        if not run:
+            return None
+        rows = self.state.list_execution_logs(execution_id)
+        if rows:
+            return [
+                ExecutionLogItem(
+                    id=r["id"],
+                    ts=r["ts"],
+                    level=r["level"],
+                    task_id=r["task_id"],
+                    agent_id=r["agent_id"],
+                    message=r["message"],
+                    details=json.loads(r["details_json"] or "{}"),
+                )
+                for r in rows
+            ]
+        # Fallback to events if execution_logs was empty (e.g. legacy CLI runs)
+        return [
+            ExecutionLogItem(
+                id=e["id"],
+                ts=e["ts"],
+                level="INFO",
+                task_id=e["task_id"],
+                agent_id="-",
+                message=e["event_type"],
+                details=json.loads(e["detail_json"] or "{}"),
+            )
+            for e in self.state.list_events(execution_id)
+        ]
+
+    def get_results(self, execution_id: str) -> PipelineResultsResponse | None:
+        run = self.state.get_run(execution_id)
+        if not run:
+            return None
+        doc_row = self.state.get_document_by_execution(execution_id)
+        doc_detail = self.get_document(doc_row["document_id"]) if doc_row else None
+
+        src_rows = self.state.list_research_sources(execution_id)
+        sources = [
+            ResearchSourceItem(
+                source_id=r["source_id"],
+                title=r["title"],
+                organization=r["organization"],
+                publication_date=r["publication_date"],
+                url=r["url"],
+                provision=r["provision"],
+                verification_status=r["verification_status"],
+                evidence_type=r["evidence_type"],
+                flags=json.loads(r["flags_json"] or "[]"),
+            )
+            for r in src_rows
+        ]
+
+        val_row = self.state.get_validation_report(execution_id)
+        val_resp = None
+        if val_row:
+            val_resp = ValidationReportResponse(
+                execution_id=execution_id,
+                validation_score=float(val_row["validation_score"]),
+                passed=bool(val_row["passed"]),
+                rubric_results=json.loads(val_row["rubric_results_json"] or "[]"),
+                missing_requirements=json.loads(val_row["missing_requirements_json"] or "[]"),
+                citation_problems=json.loads(val_row["citation_problems_json"] or "[]"),
+                safety_flags=json.loads(val_row["safety_flags_json"] or "[]"),
+                contradictions=json.loads(val_row["contradictions_json"] or "[]"),
+                feedback=json.loads(val_row["feedback_json"] or "[]"),
+                human_review_status=run.get("human_review_status") or "PENDING",
+                reviewer=run.get("reviewer") or None,
+                reviewer_comments=run.get("reviewer_comments") or None,
+                reviewed_at=run.get("reviewed_at"),
+            )
+
+        qa_task = self.state.get_task(execution_id, "qa")
+        qa_report = json.loads(qa_task["output_json"]) if qa_task and qa_task.get("output_json") else {}
+
+        rel_row = self.state.get_release_report(execution_id)
+        rel_report = {}
+        if rel_row:
+            rel_report = {
+                "release_approved": bool(rel_row["release_approved"]),
+                "checks": json.loads(rel_row["checks_json"] or "[]"),
+                "summary": rel_row["summary"],
+                "report_path": rel_row["report_path"],
+                "created_at": rel_row["created_at"],
+            }
+
+        sdir = self.output_root / run["project_id"] / execution_id
+        outputs = {}
+        for key, rel in (
+            ("sop_md", "sop/final_sop.md"),
+            ("sop_json", "sop/final_sop.json"),
+            ("sop_pdf", "sop/final_sop.pdf"),
+            ("research_json", "research/source_registry.json"),
+            ("validation_json", "validation/validation_report.json"),
+            ("qa_json", "qa/test_report.json"),
+            ("release_json", "release/release_report.json"),
+        ):
+            p = sdir / rel
+            if p.exists():
+                outputs[key] = str(p)
+
+        return PipelineResultsResponse(
+            execution_id=execution_id,
+            project_id=run["project_id"],
+            status=run["status"],
+            human_review_status=run.get("human_review_status") or "PENDING",
+            document=doc_detail,
+            research_sources=sources,
+            validation_report=val_resp,
+            qa_report=qa_report,
+            release_report=rel_report,
+            outputs=outputs,
+        )
+
+    # ---- Human review & resume -----------------------------------------------------------
+    def approve_execution(self, execution_id: str, req: HumanReviewRequest) -> HumanReviewResponse:
+        run = self.state.get_run(execution_id)
+        if not run:
+            raise LookupError(f"Unknown execution_id '{execution_id}'")
+        val_task = self.state.get_task(execution_id, "validation")
+        if not val_task or val_task["state"] != "APPROVED":
+            raise ValueError("Cannot approve execution before validation passes.")
+
+        ts = self.state.set_human_review(execution_id, "APPROVED", req.reviewer, req.comments)
+        self.state.add_execution_log(
+            execution_id,
+            "INFO",
+            f"Human review APPROVED by {req.reviewer}",
+            task_id="human_review",
+            details={"comments": req.comments},
+        )
+
+        # Resume asynchronously to execute QA, Documentation, Release
+        cfg = json.loads(run["config_json"] or "{}") or self._effective_config()
+        scenario = json.loads(run["scenario_json"])
+        mock_mode = bool(run.get("mock_mode", 1))
+        provider = create_provider(run["provider"], cfg, model=run["model"], mock_mode=mock_mode)
+        mgr = AgentManager(provider, self.state, cfg, output_root=self.output_root)
+        fut = self._executor.submit(
+            self._run_worker,
+            mgr,
+            scenario,
+            execution_id,
+            True,
+            run["project_id"],
+            bool(run.get("require_human_review", 1)),
+        )
+        with self._futures_lock:
+            self._futures[execution_id] = fut
+
+        return HumanReviewResponse(
+            execution_id=execution_id,
+            human_review_status="APPROVED",
+            pipeline_status="RUNNING",
+            reviewer=req.reviewer,
+            comments=req.comments,
+            reviewed_at=ts,
+            message="Approved. Resuming QA, documentation, and release stages.",
+        )
+
+    def reject_execution(self, execution_id: str, req: HumanReviewRequest) -> HumanReviewResponse:
+        run = self.state.get_run(execution_id)
+        if not run:
+            raise LookupError(f"Unknown execution_id '{execution_id}'")
+
+        ts = self.state.set_human_review(execution_id, "REJECTED", req.reviewer, req.comments)
+        self.state.set_run_status(execution_id, "REJECTED", finished=True)
+        self.state.escalate(execution_id, "human_review", f"Rejected by {req.reviewer}: {req.comments}")
+        self.state.add_execution_log(
+            execution_id,
+            "WARNING",
+            f"Human review REJECTED by {req.reviewer}",
+            task_id="human_review",
+            details={"comments": req.comments},
+        )
+        self.state.save_release_report(
+            execution_id,
+            False,
+            [{"name": "Qualified human review approved", "status": "FAIL", "detail": f"Rejected: {req.comments}"}],
+            "",
+            "BLOCKED (Human Review Rejected)",
+        )
+        return HumanReviewResponse(
+            execution_id=execution_id,
+            human_review_status="REJECTED",
+            pipeline_status="REJECTED",
+            reviewer=req.reviewer,
+            comments=req.comments,
+            reviewed_at=ts,
+            message="Rejected by human reviewer. Downstream QA and release are blocked.",
+        )
+
+    def resume_execution(self, execution_id: str) -> PipelineStartResponse:
+        run = self.state.get_run(execution_id)
+        if not run:
+            raise LookupError(f"Unknown execution_id '{execution_id}'")
+        if run["status"] == "COMPLETED":
+            raise ValueError("Execution is already COMPLETED.")
+        if run.get("human_review_status") == "REJECTED":
+            raise ValueError("Rejected executions cannot be resumed directly; start a new execution after fixing issues.")
+
+        cfg = json.loads(run["config_json"] or "{}") or self._effective_config()
+        scenario = json.loads(run["scenario_json"])
+        mock_mode = bool(run.get("mock_mode", 1))
+        provider = create_provider(run["provider"], cfg, model=run["model"], mock_mode=mock_mode)
+        mgr = AgentManager(provider, self.state, cfg, output_root=self.output_root)
+        self.state.add_execution_log(execution_id, "INFO", "Resuming pipeline execution")
+
+        fut = self._executor.submit(
+            self._run_worker,
+            mgr,
+            scenario,
+            execution_id,
+            True,
+            run["project_id"],
+            bool(run.get("require_human_review", 0)),
+        )
+        with self._futures_lock:
+            self._futures[execution_id] = fut
+
+        return PipelineStartResponse(
+            execution_id=execution_id,
+            project_id=run["project_id"],
+            status="RUNNING",
+            provider=run["provider"],
+            model=run["model"],
+            mock_mode=mock_mode,
+            message="Pipeline execution resumed asynchronously.",
+        )
+
+    # ---- Documents -----------------------------------------------------------------------
+    def get_document(self, document_id: str) -> DocumentDetailResponse | None:
+        row = self.state.get_document(document_id)
+        if not row:
+            return None
+        md_text = ""
+        json_obj: dict[str, Any] = {}
+        available: list[str] = []
+        md_p = Path(row["md_path"]) if row.get("md_path") else None
+        json_p = Path(row["json_path"]) if row.get("json_path") else None
+        pdf_p = Path(row["pdf_path"]) if row.get("pdf_path") else None
+        if md_p and md_p.exists():
+            md_text = md_p.read_text(encoding="utf-8")
+            available.append("markdown")
+        if json_p and json_p.exists():
+            json_obj = json.loads(json_p.read_text(encoding="utf-8"))
+            available.append("json")
+        if pdf_p and pdf_p.exists():
+            available.append("pdf")
+
+        return DocumentDetailResponse(
+            document_id=row["document_id"],
+            execution_id=row["execution_id"],
+            project_id=row["project_id"],
+            title=row["title"],
+            version=row["version"],
+            format=row["format"],
+            validation_status=row["validation_status"],
+            available_formats=available,
+            created_at=row["created_at"],
+            chapters=json_obj.get("chapters", []),
+            source_citations=json_obj.get("sources_list", []),
+            markdown_content=md_text,
+            json_content=json_obj,
+        )
+
+    def get_document_file(self, document_id: str, fmt: str = "markdown") -> tuple[Path, str, str]:
+        row = self.state.get_document(document_id)
+        if not row:
+            raise LookupError(f"Unknown document_id '{document_id}'")
+        fmt_norm = fmt.lower().strip()
+        if fmt_norm in ("md", "markdown"):
+            p = Path(row["md_path"])
+            return p, "text/markdown; charset=utf-8", f"{row['document_id']}.md"
+        if fmt_norm == "json":
+            p = Path(row["json_path"])
+            return p, "application/json", f"{row['document_id']}.json"
+        if fmt_norm == "pdf":
+            p = Path(row["pdf_path"])
+            return p, "application/pdf", f"{row['document_id']}.pdf"
+        raise ValueError("Unsupported format. Use markdown, json, or pdf.")
+
+    # ---- Dashboard / History / Settings / Health -----------------------------------------
+    def get_dashboard_summary(self) -> DashboardSummaryResponse:
+        projects = self.state.list_projects()
+        runs = list(reversed(self.state.list_runs()))
+        successful = sum(1 for r in runs if r["status"] == "COMPLETED")
+        failed = sum(1 for r in runs if r["status"] in ("FAILED", "REJECTED"))
+        pending_hr = sum(1 for r in runs if r["status"] == "AWAITING_HUMAN_REVIEW")
+        running = sum(1 for r in runs if r["status"] == "RUNNING")
+
+        overall = "IDLE"
+        if running > 0:
+            overall = "RUNNING"
+        elif pending_hr > 0:
+            overall = "AWAITING_HUMAN_REVIEW"
+        elif runs:
+            overall = runs[0]["status"]
+
+        latest = [
+            {
+                "execution_id": r["run_id"],
+                "project_id": r["project_id"],
+                "sop_title": r.get("sop_title") or r["scenario_id"],
+                "provider": r["provider"],
+                "model": r["model"],
+                "status": r["status"],
+                "human_review_status": r.get("human_review_status") or "PENDING",
+                "started_at": r["started_at"],
+                "finished_at": r.get("finished_at"),
+            }
+            for r in runs[:15]
+        ]
+        return DashboardSummaryResponse(
+            total_projects=len(projects),
+            total_executions=len(runs),
+            successful_executions=successful,
+            failed_executions=failed,
+            pending_human_reviews=pending_hr,
+            running_executions=running,
+            overall_pipeline_status=overall,
+            latest_executions=latest,
+        )
+
+    def list_executions(self) -> list[dict]:
+        return list(reversed(self.state.list_runs()))
+
+    def get_execution_report_file(self, execution_id: str) -> Path:
+        run = self.state.get_run(execution_id)
+        if not run:
+            raise LookupError(f"Unknown execution_id '{execution_id}'")
+        p = self.output_root / execution_id / "execution_report.json"
+        if not p.exists():
+            raise LookupError("Execution report not generated yet.")
+        return p
+
+    def get_settings(self) -> SettingsResponse:
+        cfg = self._effective_config()
+        env_name = cfg["gemini"].get("api_key_env", "GEMINI_API_KEY")
+        configured = bool(os.environ.get(env_name) or (env_name == "GEMINI_API_KEY" and os.environ.get("GOOGLE_API_KEY")))
+        return SettingsResponse(
+            provider="gemini" if cfg["provider"] == "openai" else cfg["provider"],
+            model=cfg["gemini"].get("model", "gemini-2.5-flash"),
+            api_key_env=env_name,
+            api_key_configured=configured,
+            mock_mode=bool(cfg.get("mock_mode", cfg["provider"] == "mock")),
+            retry_max_attempts=int(cfg["retry"]["max_attempts"]),
+            retry_backoff_seconds=float(cfg["retry"]["backoff_seconds"]),
+            logging_level=cfg.get("logging_level", "INFO"),
+            database_path=str(resolve_path(cfg["paths"]["db"])),
+            qa_run_tests=bool(cfg["qa"]["run_tests"]),
+        )
+
+    def update_settings(self, req: SettingsUpdateRequest) -> SettingsResponse:
+        updates = {k: v for k, v in req.model_dump().items() if v is not None}
+        if updates:
+            self.state.save_settings(updates)
+        return self.get_settings()
+
+    def test_provider_connection(self) -> ConnectionTestResponse:
+        cfg = self._effective_config()
+        env_name = cfg["gemini"].get("api_key_env", "GEMINI_API_KEY")
+        model = cfg["gemini"].get("model", "gemini-2.5-flash")
+        configured = bool(os.environ.get(env_name) or (env_name == "GEMINI_API_KEY" and os.environ.get("GOOGLE_API_KEY")))
+        provider_name = "gemini" if cfg["provider"] == "openai" else cfg["provider"]
+        if cfg.get("mock_mode", provider_name == "mock") or provider_name == "mock":
+            return ConnectionTestResponse(
+                ok=True,
+                provider="mock",
+                model="mock-deterministic-v1",
+                api_key_env=env_name,
+                api_key_configured=configured,
+                message="Mock mode active: deterministic offline provider is ready.",
+            )
+        if not configured:
+            return ConnectionTestResponse(
+                ok=False,
+                provider="gemini",
+                model=model,
+                api_key_env=env_name,
+                api_key_configured=False,
+                message=f"Environment variable {env_name} is not set. Export {env_name} or enable Mock Mode.",
+            )
+        try:
+            from providers.base import LLMRequest
+            prov = create_provider("gemini", cfg, model=model, mock_mode=False)
+            resp = prov.complete(
+                LLMRequest(
+                    system="Reply with JSON {\"status\": \"ok\"}",
+                    prompt="Ping",
+                    tag="connection_test",
+                )
+            )
+            return ConnectionTestResponse(
+                ok=True,
+                provider="gemini",
+                model=resp.model,
+                api_key_env=env_name,
+                api_key_configured=True,
+                message=f"Connected to Gemini API ({resp.model}).",
+            )
+        except Exception as e:
+            return ConnectionTestResponse(
+                ok=False,
+                provider="gemini",
+                model=model,
+                api_key_env=env_name,
+                api_key_configured=True,
+                message=f"Gemini API check failed: {e}",
+            )
+
+    def get_health(self) -> HealthResponse:
+        cfg = self._effective_config()
+        env_name = cfg["gemini"].get("api_key_env", "GEMINI_API_KEY")
+        configured = bool(os.environ.get(env_name) or (env_name == "GEMINI_API_KEY" and os.environ.get("GOOGLE_API_KEY")))
+        db_ok = False
+        try:
+            db_ok = self.state.ping()
+        except Exception:
+            db_ok = False
+        return HealthResponse(
+            status="ok" if db_ok else "degraded",
+            provider="gemini" if cfg["provider"] == "openai" else cfg["provider"],
+            mock_mode=bool(cfg.get("mock_mode", cfg["provider"] == "mock")),
+            database_ok=db_ok,
+            api_key_configured=configured,
+        )

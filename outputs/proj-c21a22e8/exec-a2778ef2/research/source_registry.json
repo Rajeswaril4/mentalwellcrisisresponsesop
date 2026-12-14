@@ -1,0 +1,113 @@
+{
+  "sources": [
+    {
+      "source_id": "SRC-WHO-MHGAP",
+      "title": "mhGAP Intervention Guide for mental, neurological and substance use disorders in non-specialized health settings, Version 2.0",
+      "organization": "World Health Organization",
+      "publication_date": "2016",
+      "provision": "TO_BE_CONFIRMED_BY_HUMAN_REVIEWER",
+      "url": "https://www.who.int",
+      "url_is_landing_page": true,
+      "source_type": "guidance",
+      "jurisdiction": "international",
+      "status": "unverified",
+      "notes": "Public health guidance, not law. Cite exact module/page after human verification."
+    },
+    {
+      "source_id": "SRC-WHO-PREVENT",
+      "title": "Preventing suicide: a global imperative",
+      "organization": "World Health Organization",
+      "publication_date": "2014",
+      "provision": "TO_BE_CONFIRMED_BY_HUMAN_REVIEWER",
+      "url": "https://www.who.int",
+      "url_is_landing_page": true,
+      "source_type": "guidance",
+      "jurisdiction": "international",
+      "status": "unverified",
+      "notes": "Public health report. Cite exact chapter/page after human verification."
+    },
+    {
+      "source_id": "SRC-SAMHSA-CRISIS",
+      "title": "National Guidelines for Behavioral Health Crisis Care: Best Practice Toolkit",
+      "organization": "Substance Abuse and Mental Health Services Administration (SAMHSA)",
+      "publication_date": "2020",
+      "provision": "TO_BE_CONFIRMED_BY_HUMAN_REVIEWER",
+      "url": "https://www.samhsa.gov",
+      "url_is_landing_page": true,
+      "source_type": "guidance",
+      "jurisdiction": "United States (illustrative best practice)",
+      "status": "unverified",
+      "notes": "US federal best-practice toolkit; not binding outside the US."
+    },
+    {
+      "source_id": "SRC-IN-MHCA2017",
+      "title": "Mental Healthcare Act, 2017 (India)",
+      "organization": "Government of India",
+      "publication_date": "2017",
+      "provision": "TO_BE_CONFIRMED_BY_COUNSEL",
+      "url": "https://www.indiacode.nic.in",
+      "url_is_landing_page": true,
+      "source_type": "legal",
+      "jurisdiction": "India",
+      "status": "unverified",
+      "notes": "Legal source. Applicability and specific sections must be confirmed by counsel. This pipeline does not state specific legal obligations."
+    }
+  ],
+  "classification": {
+    "SRC-WHO-MHGAP": "verified_fact",
+    "SRC-WHO-PREVENT": "verified_fact",
+    "SRC-SAMHSA-CRISIS": "verified_fact",
+    "SRC-IN-MHCA2017": "verified_fact"
+  },
+  "flags": [
+    {
+      "source_id": "SRC-WHO-MHGAP",
+      "flag": "UNVERIFIED: requires human verification before reliance"
+    },
+    {
+      "source_id": "SRC-WHO-MHGAP",
+      "flag": "PROVISION_NOT_CONFIRMED: exact provision/page/paragraph missing"
+    },
+    {
+      "source_id": "SRC-WHO-MHGAP",
+      "flag": "URL_IS_LANDING_PAGE: deep link to the exact document not recorded"
+    },
+    {
+      "source_id": "SRC-WHO-PREVENT",
+      "flag": "UNVERIFIED: requires human verification before reliance"
+    },
+    {
+      "source_id": "SRC-WHO-PREVENT",
+      "flag": "PROVISION_NOT_CONFIRMED: exact provision/page/paragraph missing"
+    },
+    {
+      "source_id": "SRC-WHO-PREVENT",
+      "flag": "URL_IS_LANDING_PAGE: deep link to the exact document not recorded"
+    },
+    {
+      "source_id": "SRC-SAMHSA-CRISIS",
+      "flag": "UNVERIFIED: requires human verification before reliance"
+    },
+    {
+      "source_id": "SRC-SAMHSA-CRISIS",
+      "flag": "PROVISION_NOT_CONFIRMED: exact provision/page/paragraph missing"
+    },
+    {
+      "source_id": "SRC-SAMHSA-CRISIS",
+      "flag": "URL_IS_LANDING_PAGE: deep link to the exact document not recorded"
+    },
+    {
+      "source_id": "SRC-IN-MHCA2017",
+      "flag": "UNVERIFIED: requires human verification before reliance"
+    },
+    {
+      "source_id": "SRC-IN-MHCA2017",
+      "flag": "PROVISION_NOT_CONFIRMED: exact provision/page/paragraph missing"
+    },
+    {
+      "source_id": "SRC-IN-MHCA2017",
+      "flag": "URL_IS_LANDING_PAGE: deep link to the exact document not recorded"
+    }
+  ],
+  "verified_count": 0
+}

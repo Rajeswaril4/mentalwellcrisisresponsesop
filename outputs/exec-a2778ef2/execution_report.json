@@ -1,0 +1,192 @@
+{
+  "run_id": "exec-a2778ef2",
+  "status": "FAILED",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "tasks": [
+    {
+      "task_id": "requirements",
+      "agent_id": "requirements_analyst",
+      "state": "APPROVED",
+      "attempts": 2,
+      "stage": 0,
+      "tokens": 421,
+      "duration_s": 3.1917999999999997,
+      "start_time": "2026-12-13T13:56:56.174959+00:00",
+      "completion_time": "2026-12-13T13:56:59.397814+00:00",
+      "validation_result": "PASS",
+      "depends_on": [],
+      "errors": [],
+      "validation": {
+        "acceptance_criteria_count": 14
+      }
+    },
+    {
+      "task_id": "research",
+      "agent_id": "research_evidence",
+      "state": "APPROVED",
+      "attempts": 1,
+      "stage": 0,
+      "tokens": 281,
+      "duration_s": 1.2528,
+      "start_time": "2026-12-13T13:56:56.172984+00:00",
+      "completion_time": "2026-12-13T13:56:57.442915+00:00",
+      "validation_result": "PASS",
+      "depends_on": [],
+      "errors": [],
+      "validation": {
+        "source_count": 4,
+        "flag_count": 12
+      }
+    },
+    {
+      "task_id": "architect",
+      "agent_id": "sop_architect",
+      "state": "FAILED",
+      "attempts": 3,
+      "stage": 1,
+      "tokens": 978,
+      "duration_s": 5.141,
+      "start_time": "2026-12-13T13:56:59.404968+00:00",
+      "completion_time": "2026-12-13T13:57:04.570086+00:00",
+      "validation_result": "FAIL",
+      "depends_on": [
+        "requirements",
+        "research"
+      ],
+      "errors": [
+        "ProviderTransientError: HTTP 503 from Gemini API"
+      ],
+      "validation": {}
+    },
+    {
+      "task_id": "generation",
+      "agent_id": "content_generation",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 2,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "architect",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "safety",
+      "agent_id": "risk_safety",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 3,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "generation"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "validation",
+      "agent_id": "validation",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 4,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "architect",
+        "generation",
+        "safety",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "qa",
+      "agent_id": "qa_testing",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 5,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "validation"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "documentation",
+      "agent_id": "documentation",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 5,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "validation",
+        "generation",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "release",
+      "agent_id": "release_manager",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 6,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "requirements",
+        "generation",
+        "safety",
+        "validation",
+        "qa",
+        "documentation"
+      ],
+      "errors": [],
+      "validation": {}
+    }
+  ],
+  "totals": {
+    "prompt_tokens": 514,
+    "completion_tokens": 1166,
+    "cost": 0.0,
+    "duration_s": 8.40875458298251
+  },
+  "escalations": [
+    {
+      "id": 9,
+      "run_id": "exec-a2778ef2",
+      "task_id": "architect",
+      "ts": "2026-12-13T13:57:04.572124+00:00",
+      "reason": "ProviderTransientError: HTTP 503 from Gemini API",
+      "status": "OPEN"
+    }
+  ]
+}

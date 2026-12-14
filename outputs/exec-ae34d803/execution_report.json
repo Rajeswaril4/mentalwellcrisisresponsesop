@@ -1,0 +1,229 @@
+{
+  "run_id": "exec-ae34d803",
+  "status": "FAILED",
+  "provider": "gemini",
+  "model": "gemini-2.5-flash",
+  "tasks": [
+    {
+      "task_id": "requirements",
+      "agent_id": "requirements_analyst",
+      "state": "FAILED",
+      "attempts": 1,
+      "stage": 0,
+      "tokens": 0,
+      "duration_s": 0.8523,
+      "start_time": "2026-12-13T12:24:39.145727+00:00",
+      "completion_time": "2026-12-13T12:25:19.105442+00:00",
+      "validation_result": "FAIL",
+      "depends_on": [],
+      "errors": [
+        "ProviderConfigError: HTTP 404 from Gemini API"
+      ],
+      "validation": {}
+    },
+    {
+      "task_id": "research",
+      "agent_id": "research_evidence",
+      "state": "FAILED",
+      "attempts": 1,
+      "stage": 0,
+      "tokens": 0,
+      "duration_s": 1.1339000000000001,
+      "start_time": "2026-12-13T12:24:39.147634+00:00",
+      "completion_time": "2026-12-13T12:25:19.094850+00:00",
+      "validation_result": "FAIL",
+      "depends_on": [],
+      "errors": [
+        "ProviderConfigError: HTTP 404 from Gemini API"
+      ],
+      "validation": {}
+    },
+    {
+      "task_id": "architect",
+      "agent_id": "sop_architect",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 1,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "requirements",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "generation",
+      "agent_id": "content_generation",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 2,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "architect",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "safety",
+      "agent_id": "risk_safety",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 3,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "generation"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "validation",
+      "agent_id": "validation",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 4,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "architect",
+        "generation",
+        "safety",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "qa",
+      "agent_id": "qa_testing",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 5,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "validation"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "documentation",
+      "agent_id": "documentation",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 5,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "validation",
+        "generation",
+        "research"
+      ],
+      "errors": [],
+      "validation": {}
+    },
+    {
+      "task_id": "release",
+      "agent_id": "release_manager",
+      "state": "PENDING",
+      "attempts": 0,
+      "stage": 6,
+      "tokens": 0,
+      "duration_s": 0.0,
+      "start_time": null,
+      "completion_time": null,
+      "validation_result": "",
+      "depends_on": [
+        "requirements",
+        "generation",
+        "safety",
+        "validation",
+        "qa",
+        "documentation"
+      ],
+      "errors": [],
+      "validation": {}
+    }
+  ],
+  "totals": {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cost": 0.0,
+    "duration_s": 0.3044232919928618
+  },
+  "escalations": [
+    {
+      "id": 2,
+      "run_id": "exec-ae34d803",
+      "task_id": "requirements",
+      "ts": "2026-12-13T12:24:39.485823+00:00",
+      "reason": "ProviderConfigError: HTTP 404 from Gemini API",
+      "status": "OPEN"
+    },
+    {
+      "id": 3,
+      "run_id": "exec-ae34d803",
+      "task_id": "research",
+      "ts": "2026-12-13T12:24:39.492927+00:00",
+      "reason": "ProviderConfigError: HTTP 404 from Gemini API",
+      "status": "OPEN"
+    },
+    {
+      "id": 4,
+      "run_id": "exec-ae34d803",
+      "task_id": "requirements",
+      "ts": "2026-12-13T12:25:15.466337+00:00",
+      "reason": "ProviderConfigError: HTTP 404 from Gemini API",
+      "status": "OPEN"
+    },
+    {
+      "id": 5,
+      "run_id": "exec-ae34d803",
+      "task_id": "research",
+      "ts": "2026-12-13T12:25:15.756107+00:00",
+      "reason": "ProviderConfigError: HTTP 404 from Gemini API",
+      "status": "OPEN"
+    },
+    {
+      "id": 6,
+      "run_id": "exec-ae34d803",
+      "task_id": "research",
+      "ts": "2026-12-13T12:25:19.100294+00:00",
+      "reason": "ProviderConfigError: HTTP 404 from Gemini API",
+      "status": "OPEN"
+    },
+    {
+      "id": 7,
+      "run_id": "exec-ae34d803",
+      "task_id": "requirements",
+      "ts": "2026-12-13T12:25:19.108754+00:00",
+      "reason": "ProviderConfigError: HTTP 404 from Gemini API",
+      "status": "OPEN"
+    }
+  ]
+}

@@ -1,0 +1,445 @@
+"""SQLite-backed shared project state: projects, runs, tasks, logs, research, documents, validation, reviews, releases."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from config import ROOT
+from database.migrations import apply_migrations
+from schemas.errors import InvalidTransition, PipelineError
+from schemas.models import ALLOWED_TRANSITIONS, TaskState
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class StateManager:
+    def __init__(self, db_path):
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript((ROOT / "database" / "schema.sql").read_text(encoding="utf-8"))
+        apply_migrations(self._conn)
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
+
+    def _exec(self, sql, params=()):
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            self._conn.commit()
+            return cur
+
+    def _all(self, sql, params=()):
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def ping(self) -> bool:
+        with self._lock:
+            self._conn.execute("SELECT 1").fetchone()
+            return True
+
+    # ---- projects ------------------------------------------------------------------------
+    def create_project(self, data: dict) -> dict:
+        now = _now()
+        pid = data.get("project_id") or f"proj-{uuid.uuid4().hex[:8]}"
+        scenario = data.get("scenario") or {
+            "scenario_id": pid,
+            "name": data["project_name"],
+            "sop_title": data["sop_title"],
+            "synthetic": True,
+            "organisation_type": data["organization_type"],
+            "target_audience": data.get("target_audience", ""),
+            "jurisdiction": data.get("jurisdiction", "UNSPECIFIED"),
+            "sop_scope": data.get("sop_scope", ""),
+            "required_chapters": data.get("required_chapters", []),
+            "additional_requirements": data.get("additional_requirements", ""),
+            "roles": data.get("roles", ["Frontline staff", "Wellbeing lead"]),
+            "description": data.get("sop_scope", ""),
+        }
+        self._exec(
+            """
+            INSERT INTO projects (
+              project_id, project_name, sop_title, organization_type, target_audience,
+              jurisdiction, sop_scope, required_chapters_json, additional_requirements,
+              roles_json, provider, model, output_format, mock_mode, scenario_json,
+              created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                pid,
+                data["project_name"],
+                data["sop_title"],
+                data["organization_type"],
+                data.get("target_audience", ""),
+                data.get("jurisdiction", "UNSPECIFIED"),
+                data.get("sop_scope", ""),
+                json.dumps(data.get("required_chapters", [])),
+                data.get("additional_requirements", ""),
+                json.dumps(data.get("roles", [])),
+                data.get("provider", "mock"),
+                data.get("model", "mock-deterministic-v1"),
+                data.get("output_format", "all"),
+                1 if data.get("mock_mode", True) else 0,
+                json.dumps(scenario),
+                now,
+                now,
+            ),
+        )
+        return self.get_project(pid)
+
+    def get_project(self, project_id: str) -> dict | None:
+        rows = self._all("SELECT * FROM projects WHERE project_id=?", (project_id,))
+        return rows[0] if rows else None
+
+    def list_projects(self) -> list[dict]:
+        return self._all("SELECT * FROM projects ORDER BY created_at DESC")
+
+    # ---- runs ----------------------------------------------------------------------------
+    def create_run(
+        self,
+        run_id,
+        project_id,
+        scenario,
+        provider,
+        model,
+        config,
+        sop_title: str = "",
+        mock_mode: bool = True,
+        require_human_review: bool = False,
+    ):
+        self._exec(
+            """
+            INSERT OR IGNORE INTO runs (
+              run_id, project_id, scenario_id, scenario_json, provider, model,
+              status, started_at, finished_at, config_json, sop_title, mock_mode,
+              require_human_review, human_review_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                run_id,
+                project_id,
+                scenario.get("scenario_id", project_id),
+                json.dumps(scenario),
+                provider,
+                model,
+                "RUNNING",
+                _now(),
+                None,
+                json.dumps(config),
+                sop_title or scenario.get("sop_title") or f"Mental Wellness Crisis Response SOP: {scenario.get('name', '')}",
+                1 if mock_mode else 0,
+                1 if require_human_review else 0,
+                "PENDING",
+            ),
+        )
+
+    def get_run(self, run_id):
+        rows = self._all("SELECT * FROM runs WHERE run_id=?", (run_id,))
+        return rows[0] if rows else None
+
+    def list_runs(self):
+        return self._all(
+            "SELECT run_id, project_id, scenario_id, sop_title, provider, model, mock_mode, "
+            "status, human_review_status, require_human_review, started_at, finished_at "
+            "FROM runs ORDER BY started_at"
+        )
+
+    def set_run_status(self, run_id, status, finished=False):
+        self._exec(
+            "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",
+            (status, _now() if finished else None, run_id),
+        )
+
+    def update_run_provider(self, run_id, provider, model):
+        self._exec(
+            "UPDATE runs SET provider=?, model=?, status='RUNNING', finished_at=NULL WHERE run_id=?",
+            (provider, model, run_id),
+        )
+
+    def set_human_review(self, run_id: str, status: str, reviewer: str, comments: str) -> str:
+        ts = _now()
+        with self._lock:
+            self._exec(
+                "UPDATE runs SET human_review_status=?, reviewer=?, reviewer_comments=?, reviewed_at=? WHERE run_id=?",
+                (status, reviewer, comments, ts, run_id),
+            )
+            self._exec(
+                "INSERT INTO human_reviews (execution_id, status, reviewer, comments, created_at) VALUES (?,?,?,?,?)",
+                (run_id, status, reviewer, comments, ts),
+            )
+        return ts
+
+    def list_human_reviews(self, run_id: str) -> list[dict]:
+        return self._all("SELECT * FROM human_reviews WHERE execution_id=? ORDER BY id DESC", (run_id,))
+
+    # ---- tasks ---------------------------------------------------------------------------
+    def register_task(self, run_id, spec, depends_on):
+        self._exec(
+            "INSERT OR IGNORE INTO tasks (run_id, task_id, agent_id, state, depends_on, spec_json) VALUES (?,?,?,?,?,?)",
+            (run_id, spec.task_id, spec.agent_id, TaskState.PENDING.value, json.dumps(depends_on), json.dumps(spec.to_dict())),
+        )
+
+    def get_task(self, run_id, task_id):
+        rows = self._all("SELECT * FROM tasks WHERE run_id=? AND task_id=?", (run_id, task_id))
+        return rows[0] if rows else None
+
+    def list_tasks(self, run_id):
+        return self._all("SELECT * FROM tasks WHERE run_id=? ORDER BY rowid", (run_id,))
+
+    def get_state(self, run_id, task_id) -> TaskState:
+        return TaskState(self.get_task(run_id, task_id)["state"])
+
+    def transition(self, run_id, task_id, new: TaskState, detail=None):
+        with self._lock:
+            cur = self.get_state(run_id, task_id)
+            if new not in ALLOWED_TRANSITIONS[cur]:
+                raise InvalidTransition(f"{task_id}: {cur.value} -> {new.value} is not allowed")
+            now = _now()
+            if new == TaskState.IN_PROGRESS:
+                self._exec(
+                    "UPDATE tasks SET state=?, start_time=COALESCE(start_time, ?) WHERE run_id=? AND task_id=?",
+                    (new.value, now, run_id, task_id),
+                )
+            elif new in (TaskState.APPROVED, TaskState.FAILED):
+                self._exec(
+                    "UPDATE tasks SET state=?, completion_time=? WHERE run_id=? AND task_id=?",
+                    (new.value, now, run_id, task_id),
+                )
+            else:
+                self._exec("UPDATE tasks SET state=? WHERE run_id=? AND task_id=?", (new.value, run_id, task_id))
+            self.add_event(run_id, task_id, "STATE", {"from": cur.value, "to": new.value, **(detail or {})})
+
+    def force_reset(self, run_id, task_id, reason):
+        """Recovery only (resume): return a non-APPROVED task to PENDING."""
+        with self._lock:
+            cur = self.get_state(run_id, task_id)
+            if cur == TaskState.APPROVED:
+                raise InvalidTransition("cannot reset an APPROVED task")
+            self._exec(
+                "UPDATE tasks SET state='PENDING', attempts=0, completion_time=NULL WHERE run_id=? AND task_id=?",
+                (run_id, task_id),
+            )
+            self.add_event(run_id, task_id, "RESET", {"from": cur.value, "reason": reason})
+
+    def increment_attempts(self, run_id, task_id) -> int:
+        with self._lock:
+            self._exec("UPDATE tasks SET attempts=attempts+1 WHERE run_id=? AND task_id=?", (run_id, task_id))
+            return self.get_task(run_id, task_id)["attempts"]
+
+    def save_result(self, run_id, task_id, result, usage):
+        val_summary = "PASS" if result.status == "success" else "FAIL"
+        if result.validation_results:
+            if result.validation_results.get("skipped"):
+                val_summary = "SKIPPED"
+            elif result.validation_results.get("schema_errors"):
+                val_summary = "SCHEMA_FAIL"
+        self._exec(
+            "UPDATE tasks SET output_json=?, evidence_json=?, validation_json=?, errors_json=?, metadata_json=?, "
+            "prompt_tokens=prompt_tokens+?, completion_tokens=completion_tokens+?, cost=cost+?, duration_s=duration_s+?, "
+            "validation_result=? WHERE run_id=? AND task_id=?",
+            (
+                json.dumps(result.structured_output),
+                json.dumps(result.evidence),
+                json.dumps(result.validation_results),
+                json.dumps(result.errors),
+                json.dumps(result.execution_metadata),
+                usage["prompt_tokens"],
+                usage["completion_tokens"],
+                usage["cost"],
+                result.execution_metadata.get("duration_s", 0),
+                val_summary,
+                run_id,
+                task_id,
+            ),
+        )
+
+    def get_approved_output(self, run_id, task_id) -> dict:
+        t = self.get_task(run_id, task_id)
+        if t is None or t["state"] != TaskState.APPROVED.value:
+            raise PipelineError(f"output of '{task_id}' is not APPROVED; downstream agents may not consume it")
+        return json.loads(t["output_json"])
+
+    # ---- events / logs / transcripts / escalations ---------------------------------------
+    def add_event(self, run_id, task_id, event_type, detail=None):
+        self._exec(
+            "INSERT INTO events (run_id, task_id, ts, event_type, detail_json) VALUES (?,?,?,?,?)",
+            (run_id, task_id, _now(), event_type, json.dumps(detail or {})),
+        )
+
+    def list_events(self, run_id):
+        return self._all("SELECT * FROM events WHERE run_id=? ORDER BY id", (run_id,))
+
+    def add_execution_log(self, execution_id: str, level: str, message: str, task_id: str = "-", agent_id: str = "-", details: dict | None = None):
+        self._exec(
+            "INSERT INTO execution_logs (execution_id, task_id, agent_id, ts, level, message, details_json) VALUES (?,?,?,?,?,?,?)",
+            (execution_id, task_id, agent_id, _now(), level, message, json.dumps(details or {})),
+        )
+
+    def list_execution_logs(self, execution_id: str) -> list[dict]:
+        return self._all("SELECT * FROM execution_logs WHERE execution_id=? ORDER BY id", (execution_id,))
+
+    def add_transcript(self, run_id, task_id, agent_id, req, resp_text, provider, model, pt, ct, cost, error=None):
+        self._exec(
+            "INSERT INTO transcripts (run_id, task_id, agent_id, ts, tag, provider, model, system_prompt, prompt, "
+            "response, prompt_tokens, completion_tokens, cost, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, task_id, agent_id, _now(), req.tag, provider, model, req.system, req.prompt, resp_text, pt, ct, cost, error),
+        )
+
+    def list_transcripts(self, run_id):
+        return self._all("SELECT * FROM transcripts WHERE run_id=? ORDER BY id", (run_id,))
+
+    def escalate(self, run_id, task_id, reason):
+        self._exec(
+            "INSERT INTO escalations (run_id, task_id, ts, reason) VALUES (?,?,?,?)",
+            (run_id, task_id, _now(), reason),
+        )
+
+    def list_escalations(self, run_id):
+        return self._all("SELECT * FROM escalations WHERE run_id=? ORDER BY id", (run_id,))
+
+    # ---- research / validation / documents / releases / settings -------------------------
+    def save_research_sources(self, execution_id: str, sources: list[dict], flags: list[dict]) -> None:
+        flags_by_id: dict[str, list[str]] = {}
+        for f in flags:
+            flags_by_id.setdefault(f["source_id"], []).append(f["flag"])
+        with self._lock:
+            self._exec("DELETE FROM research_sources WHERE execution_id=?", (execution_id,))
+            for s in sources:
+                sid = s["source_id"]
+                self._exec(
+                    """
+                    INSERT INTO research_sources (
+                      execution_id, source_id, title, organization, publication_date,
+                      url, provision, verification_status, evidence_type, flags_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        execution_id,
+                        sid,
+                        s["title"],
+                        s["organization"],
+                        s["publication_date"],
+                        s["url"],
+                        s["provision"],
+                        s.get("status", "unverified"),
+                        s.get("source_type", "guidance"),
+                        json.dumps(flags_by_id.get(sid, [])),
+                    ),
+                )
+
+    def list_research_sources(self, execution_id: str) -> list[dict]:
+        return self._all("SELECT * FROM research_sources WHERE execution_id=? ORDER BY id", (execution_id,))
+
+    def save_validation_report(self, execution_id: str, report: dict) -> None:
+        with self._lock:
+            self._exec("DELETE FROM validation_reports WHERE execution_id=?", (execution_id,))
+            self._exec(
+                """
+                INSERT INTO validation_reports (
+                  execution_id, validation_score, passed, rubric_results_json,
+                  missing_requirements_json, citation_problems_json, safety_flags_json,
+                  contradictions_json, feedback_json, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    execution_id,
+                    float(report.get("validation_score", 0.0)),
+                    1 if report.get("passed") else 0,
+                    json.dumps(report.get("rubric_results", [])),
+                    json.dumps(report.get("missing_requirements", [])),
+                    json.dumps(report.get("citation_problems", [])),
+                    json.dumps(report.get("safety_flags", [])),
+                    json.dumps(report.get("contradictions", [])),
+                    json.dumps(report.get("feedback", [])),
+                    _now(),
+                ),
+            )
+
+    def get_validation_report(self, execution_id: str) -> dict | None:
+        rows = self._all("SELECT * FROM validation_reports WHERE execution_id=? ORDER BY id DESC LIMIT 1", (execution_id,))
+        return rows[0] if rows else None
+
+    def save_document(self, doc: dict) -> dict:
+        now = _now()
+        doc_id = doc.get("document_id") or f"doc-{doc['execution_id']}"
+        with self._lock:
+            self._exec(
+                """
+                INSERT OR REPLACE INTO documents (
+                  document_id, execution_id, project_id, title, version, format,
+                  md_path, json_path, pdf_path, validation_status, summary_json, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    doc_id,
+                    doc["execution_id"],
+                    doc["project_id"],
+                    doc["title"],
+                    doc.get("version", "1.0-DRAFT"),
+                    doc.get("format", "all"),
+                    doc.get("md_path", ""),
+                    doc.get("json_path", ""),
+                    doc.get("pdf_path", ""),
+                    doc.get("validation_status", "PENDING"),
+                    json.dumps(doc.get("summary", {})),
+                    now,
+                ),
+            )
+        return self.get_document(doc_id)
+
+    def get_document(self, document_id: str) -> dict | None:
+        rows = self._all("SELECT * FROM documents WHERE document_id=?", (document_id,))
+        if rows:
+            return rows[0]
+        rows = self._all("SELECT * FROM documents WHERE execution_id=? ORDER BY created_at DESC LIMIT 1", (document_id,))
+        return rows[0] if rows else None
+
+    def get_document_by_execution(self, execution_id: str) -> dict | None:
+        rows = self._all("SELECT * FROM documents WHERE execution_id=? ORDER BY created_at DESC LIMIT 1", (execution_id,))
+        return rows[0] if rows else None
+
+    def list_documents(self, execution_id: str | None = None) -> list[dict]:
+        if execution_id:
+            return self._all("SELECT * FROM documents WHERE execution_id=? ORDER BY created_at DESC", (execution_id,))
+        return self._all("SELECT * FROM documents ORDER BY created_at DESC")
+
+    def save_release_report(self, execution_id: str, release_approved: bool, checks: list[dict], report_path: str, summary: str) -> None:
+        with self._lock:
+            self._exec("DELETE FROM release_reports WHERE execution_id=?", (execution_id,))
+            self._exec(
+                """
+                INSERT INTO release_reports (execution_id, release_approved, checks_json, report_path, summary, created_at)
+                VALUES (?,?,?,?,?,?)
+                """,
+                (execution_id, 1 if release_approved else 0, json.dumps(checks), report_path, summary, _now()),
+            )
+
+    def get_release_report(self, execution_id: str) -> dict | None:
+        rows = self._all("SELECT * FROM release_reports WHERE execution_id=? ORDER BY id DESC LIMIT 1", (execution_id,))
+        return rows[0] if rows else None
+
+    def get_settings(self) -> dict:
+        rows = self._all("SELECT key, value_json FROM app_settings")
+        return {r["key"]: json.loads(r["value_json"]) for r in rows}
+
+    def save_settings(self, updates: dict) -> dict:
+        now = _now()
+        with self._lock:
+            for k, v in updates.items():
+                if k.lower().endswith("api_key") or "secret" in k.lower():
+                    continue  # Never persist secrets in SQLite
+                self._exec(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?,?,?)",
+                    (k, json.dumps(v), now),
+                )
+        return self.get_settings()

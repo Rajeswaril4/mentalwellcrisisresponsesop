@@ -1,0 +1,22 @@
+{"ts": "2026-12-13T12:07:41.953460+00:00", "level": "INFO", "msg": "Pipeline execution started", "run_id": "exec-1a377b83", "task_id": "-", "agent_id": "-", "resume": true, "already_approved": [], "require_human_review": true}
+{"ts": "2026-12-13T12:07:41.959694+00:00", "level": "INFO", "msg": "Starting task 'requirements' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "requirements", "agent_id": "requirements_analyst"}
+{"ts": "2026-12-13T12:07:41.960549+00:00", "level": "INFO", "msg": "Starting task 'research' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "research", "agent_id": "research_evidence"}
+{"ts": "2026-12-13T12:07:41.970507+00:00", "level": "INFO", "msg": "Task 'requirements' approved", "run_id": "exec-1a377b83", "task_id": "requirements", "agent_id": "requirements_analyst", "duration_s": 0.0011}
+{"ts": "2026-12-13T12:07:41.974962+00:00", "level": "INFO", "msg": "Task 'research' approved", "run_id": "exec-1a377b83", "task_id": "research", "agent_id": "research_evidence", "duration_s": 0.003}
+{"ts": "2026-12-13T12:07:41.977407+00:00", "level": "INFO", "msg": "Starting task 'architect' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "architect", "agent_id": "sop_architect"}
+{"ts": "2026-12-13T12:07:41.982236+00:00", "level": "INFO", "msg": "Task 'architect' approved", "run_id": "exec-1a377b83", "task_id": "architect", "agent_id": "sop_architect", "duration_s": 0.0005}
+{"ts": "2026-12-13T12:07:41.986370+00:00", "level": "INFO", "msg": "Starting task 'generation' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "generation", "agent_id": "content_generation"}
+{"ts": "2026-12-13T12:07:42.025451+00:00", "level": "INFO", "msg": "Task 'generation' approved", "run_id": "exec-1a377b83", "task_id": "generation", "agent_id": "content_generation", "duration_s": 0.0166}
+{"ts": "2026-12-13T12:07:42.032073+00:00", "level": "INFO", "msg": "Starting task 'safety' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "safety", "agent_id": "risk_safety"}
+{"ts": "2026-12-13T12:07:42.039696+00:00", "level": "INFO", "msg": "Task 'safety' approved", "run_id": "exec-1a377b83", "task_id": "safety", "agent_id": "risk_safety", "duration_s": 0.0022}
+{"ts": "2026-12-13T12:07:42.045390+00:00", "level": "INFO", "msg": "Starting task 'validation' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "validation", "agent_id": "validation"}
+{"ts": "2026-12-13T12:07:42.057009+00:00", "level": "INFO", "msg": "Task 'validation' approved", "run_id": "exec-1a377b83", "task_id": "validation", "agent_id": "validation", "duration_s": 0.0016}
+{"ts": "2026-12-13T12:07:42.137577+00:00", "level": "INFO", "msg": "Awaiting qualified human review approval", "run_id": "exec-1a377b83", "task_id": "-", "agent_id": "-"}
+{"ts": "2026-12-13T12:09:40.579875+00:00", "level": "INFO", "msg": "Pipeline execution started", "run_id": "exec-1a377b83", "task_id": "-", "agent_id": "-", "resume": true, "already_approved": ["architect", "generation", "requirements", "research", "safety", "validation"], "require_human_review": true}
+{"ts": "2026-12-13T12:09:40.588360+00:00", "level": "INFO", "msg": "Starting task 'qa' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "qa", "agent_id": "qa_testing"}
+{"ts": "2026-12-13T12:09:40.589190+00:00", "level": "INFO", "msg": "Starting task 'documentation' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "documentation", "agent_id": "documentation"}
+{"ts": "2026-12-13T12:09:40.612415+00:00", "level": "INFO", "msg": "Task 'qa' approved", "run_id": "exec-1a377b83", "task_id": "qa", "agent_id": "qa_testing", "duration_s": 0.0003}
+{"ts": "2026-12-13T12:09:40.670559+00:00", "level": "INFO", "msg": "Task 'documentation' approved", "run_id": "exec-1a377b83", "task_id": "documentation", "agent_id": "documentation", "duration_s": 0.0756}
+{"ts": "2026-12-13T12:09:40.672718+00:00", "level": "INFO", "msg": "Starting task 'release' (attempt 1)", "run_id": "exec-1a377b83", "task_id": "release", "agent_id": "release_manager"}
+{"ts": "2026-12-13T12:09:40.679037+00:00", "level": "INFO", "msg": "Task 'release' approved", "run_id": "exec-1a377b83", "task_id": "release", "agent_id": "release_manager", "duration_s": 0.0005}
+{"ts": "2026-12-13T12:09:40.679868+00:00", "level": "INFO", "msg": "Pipeline execution finished with status COMPLETED", "run_id": "exec-1a377b83", "task_id": "-", "agent_id": "-", "status": "COMPLETED", "failed": [], "blocked": []}
